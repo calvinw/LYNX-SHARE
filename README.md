@@ -1,13 +1,22 @@
 > [!NOTE]
 > **This is the `remote-api-ui` branch of a fork of [Ka1-S/LYNX-SHARE](https://github.com/Ka1-S/LYNX-SHARE).** It is
-> upstream LYNX SHARE plus five small operations for its official Remote Control API (`lynx-control/1`), so an AI
-> agent can also save, start a new project, pause, play from a position and open the piano roll on a channel:
-> `project.save`, `project.new`, `transport.pause`, `ui.select`, and `mode` / `pattern` / `fromTicks` on
-> `transport.play`. They are documented under
-> [View, transport and file operations](docs/REMOTE_CONTROL.md#view-transport-and-file-operations).
+> upstream LYNX SHARE plus a few operations for its official Remote Control API (`lynx-control/1`), so an AI agent
+> can work with the project the way a producer does:
 >
-> **Use it with [LynxShareMCP](https://github.com/calvinw/LynxShareMCP)**, an MCP server for Claude Code and Codex.
-> The MCP works with an official LYNX SHARE release too; this branch only adds those five tools. Download links and
+> - **Files and view:** `project.save`, `project.new`, `transport.pause`, `ui.select` (pattern, channel, piano roll),
+>   and `mode` / `pattern` / `fromTicks` on `transport.play`.
+> - **Sounds:** `channel.load_file` loads a sample, FL synth preset, SoundFont preset or saved plugin preset onto a
+>   channel; `channel.save_preset` saves a hosted plugin (e.g. Serum 2) with its whole state as a `.lynxpreset`;
+>   `browser.selection` reports what the producer highlighted in the Browser.
+> - **While playing:** note edits (`notesWhilePlaying`), Playlist track on/off and names (`playlist.tracks`,
+>   `tracksWhilePlaying`) and channel/mixer volume, pan and mute (`levelsWhilePlaying`) work without stopping.
+>
+> They are documented under
+> [View, transport and file operations](docs/REMOTE_CONTROL.md#view-transport-and-file-operations); `status`
+> `capabilities` says which ones the running build has.
+>
+> **Use it with [LynxShareMCP](https://github.com/calvinw/LynxShareMCP)** 0.3.0 or later, an MCP server for Claude
+> Code and Codex. The MCP works with an official LYNX SHARE release too, without these extras. Download links and
 > badges below point to upstream's releases, which do not have them. This branch has no prebuilt downloads: build it
 > from source.
 
