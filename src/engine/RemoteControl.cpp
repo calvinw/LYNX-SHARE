@@ -266,7 +266,7 @@ struct RemoteControl::Impl final : juce::Thread
                     { "maxRequestBytes", (int) maxMessage }, { "maxResponseBytes", (int) maxMessage },
                     { "authentication", "hmac-sha256-mutual" }, { "capabilities", status()["capabilities"] },
                     { "operations", juce::var ([] {
-                          juce::StringArray ops { "api.describe", "status", "changes", "session.inspect", "device.state", "project.read", "project.edit", "pattern.create", "pattern.clone", "pattern.set", "pattern.notes", "plugin.inspect", "effect.catalog", "instrument.catalog", "playlist.inspect", "tempo.set", "mixer.set", "channel.set", "channel.create", "instrument.replace", "pattern.replace_notes", "plugin.parameters_set", "effect.load", "effect.remove", "playlist.edit", "transport.play", "transport.stop", "transport.pause", "ui.select", "project.save", "project.new", "history.undo", "history.redo" };
+                          juce::StringArray ops { "api.describe", "status", "changes", "session.inspect", "device.state", "project.read", "project.edit", "pattern.create", "pattern.clone", "pattern.set", "pattern.notes", "plugin.inspect", "effect.catalog", "instrument.catalog", "playlist.inspect", "tempo.set", "mixer.set", "channel.set", "channel.create", "instrument.replace", "pattern.replace_notes", "plugin.parameters_set", "effect.load", "effect.remove", "playlist.edit", "transport.play", "transport.stop", "transport.pause", "ui.select", "project.save", "project.new", "channel.load_file", "channel.save_preset", "history.undo", "history.redo" };
                           if (extensionHandler())
                               ops.addArray (extensionOperations()); // (round 190np: --demo)
                           return ops;
@@ -377,6 +377,7 @@ struct RemoteControl::Impl final : juce::Thread
 
             if (op != "transport.play" && op != "transport.stop" && op != "tempo.set" && op != "mixer.set"
                 && op != "channel.set" && op != "pattern.replace_notes" && op != "history.undo" && op != "history.redo"
+                && op != "channel.load_file" && op != "channel.save_preset"
                 && ! isRemotePluginOperation (op) && ! isRemotePlaylistOperation (op) && ! isRemoteInstrumentOperation (op)
                 && ! isRemoteProjectOperation (op) && ! isRemotePatternOperation (op))
                 invalid ("Unsupported operation: " + op);
@@ -408,6 +409,60 @@ struct RemoteControl::Impl final : juce::Thread
                 return dispatchRemotePattern (engine, op, args, cancelled);
             if (isRemotePlaylistOperation (op))
                 return dispatchRemotePlaylist (engine, op, args, cancelled);
+
+            // A channel's sound from a file (sample, SoundFont preset, FL synth preset), like the Browser opens it.
+            if (op == "channel.load_file")
+            {
+                fields (args, { "path", "channel", "name", "bank", "program", "expectedProjectId", "expectedRevision", "expectedEpoch" });
+                const auto& hooks = uiHooks();
+                if (! hooks.loadSound) invalid ("Loading sounds is unavailable");
+                if (engine.getTransport().playing.load()) throw RemoteError ("busy", "Stop playback before loading a sound");
+                const auto path = string (args, "path");
+                if (! juce::File::isAbsolutePath (path)) invalid ("path must be absolute");
+                const auto channel = args.hasProperty ("channel") ? (int) integer (args, "channel", 0, (juce::int64) s.channels.size() - 1) : -1;
+                const auto name = args.hasProperty ("name") ? string (args, "name") : juce::String();
+                const auto bank = args.hasProperty ("bank") ? (int) integer (args, "bank", 0, 128) : -1;
+                const auto program = args.hasProperty ("program") ? (int) integer (args, "program", 0, 127) : -1;
+                if ((bank < 0) != (program < 0)) invalid ("bank and program go together");
+                try
+                {
+                    const auto loaded = hooks.loadSound (juce::File (path), channel, name, bank, program);
+                    const auto& now = engine.getSong();
+                    return object ({ { "channel", loaded.channel }, { "kind", loaded.kind }, { "name", loaded.name },
+                                     { "channelId", text (uids::toHex (now.channels[(std::size_t) loaded.channel].uid)) } });
+                }
+                catch (const std::runtime_error& e)
+                {
+                    throw RemoteError ("failed", e.what());
+                }
+            }
+
+            // A channel's hosted plugin saved as a preset file: guarded like every edit, but no project change and no undo step.
+            if (op == "channel.save_preset")
+            {
+                fields (args, { "channel", "path", "name", "expectedProjectId", "expectedRevision", "expectedEpoch" });
+                const auto& hooks = uiHooks();
+                if (! hooks.savePreset) invalid ("Saving presets is unavailable");
+                const auto channel = (int) integer (args, "channel", 0, (juce::int64) s.channels.size() - 1);
+                juce::File file;
+                if (args.hasProperty ("path"))
+                {
+                    const auto path = string (args, "path");
+                    if (! juce::File::isAbsolutePath (path)) invalid ("path must be absolute");
+                    file = juce::File (path);
+                }
+                const auto name = args.hasProperty ("name") ? string (args, "name") : juce::String();
+                if (file == juce::File() && name.trim().isEmpty()) invalid ("give a name or a path");
+                try
+                {
+                    const auto saved = hooks.savePreset (channel, file, name);
+                    return object ({ { "path", saved.getFullPathName() }, { "channel", channel } });
+                }
+                catch (const std::runtime_error& e)
+                {
+                    throw RemoteError ("failed", e.what());
+                }
+            }
 
             if (op == "transport.play")
             {

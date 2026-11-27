@@ -669,6 +669,7 @@ if(LYNX_BUILD_APP)
         src/ui/AutomationUi.cpp
         src/ui/ModRing.cpp
         src/ui/RemoteControl.cpp
+        src/ui/RemoteSounds.cpp
         src/ui/ControllerEditors.cpp
         src/ui/MidiOutEditor.cpp
         src/ui/VisualEditors.cpp

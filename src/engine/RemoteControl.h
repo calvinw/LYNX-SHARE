@@ -35,6 +35,14 @@ public:
         std::function<juce::File (const juce::File& file)> save;
         // Starts LYNX's default new project (File › New without its dialog), saved to `file` when given.
         std::function<void (const juce::File& file)> newProject;
+        // `channel.load_file`: gives channel `channel` (or a new one when < 0) the sound in `file` - a sample, a
+        // SoundFont preset (bank/program < 0: its lowest) or a converted FL synth preset. Returns {channel index,
+        // kind, name} or throws std::runtime_error with the reason. One undo step.
+        struct LoadedSound { int channel = -1; juce::String kind, name; };
+        std::function<LoadedSound (const juce::File& file, int channel, const juce::String& name, int bank, int program)> loadSound;
+        // `channel.save_preset`: channel `channel`'s hosted plugin as a .lynxpreset (to `file`, else the plugin's
+        // presets folder under `name`). Returns the file or throws std::runtime_error. Writes a file only: no undo step.
+        std::function<juce::File (int channel, const juce::File& file, const juce::String& name)> savePreset;
     };
     static void setUiHooks (UiHooks hooks);
 

@@ -35,6 +35,7 @@
 #include "core/SessionOps.h"
 #include "ui/ClipGridComponent.h"
 #include "ui/ArticulatorTools.h"
+#include "ui/RemoteSounds.h"
 #include "ui/ExternalDrag.h"
 #include "ui/LabelFont.h"
 #include "ui/SessionMixer.h"
@@ -4927,7 +4928,14 @@ public:
                 if (mainWindow == nullptr) throw std::runtime_error ("No window");
                 return mainWindow->getContent().saveForRemote (file);
             },
-            [this] (const juce::File& file) { if (mainWindow != nullptr) mainWindow->getContent().newProjectForRemote (file); } });
+            [this] (const juce::File& file) { if (mainWindow != nullptr) mainWindow->getContent().newProjectForRemote (file); },
+            [this] (const juce::File& file, int channel, const juce::String& name, int bank, int program) {
+                const auto loaded = lynx::loadSoundForRemote (*engine, file, channel, name, bank, program);
+                return lynx::RemoteControl::UiHooks::LoadedSound { loaded.channel, loaded.kind, loaded.name };
+            },
+            [this] (int channel, const juce::File& file, const juce::String& name) {
+                return lynx::savePresetForRemote (*engine, channel, file, name);
+            } });
         lynx::remoteui::install ([this] (bool enabled) {
             remoteControl = nullptr;
             if (enabled)

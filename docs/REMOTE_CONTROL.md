@@ -329,6 +329,23 @@ data. `api.describe` lists them when the running build has them.
   the open project has unsaved changes, so it never discards work. The result
   has `path` (empty when none was given) and the new `projectId`; the project
   identity changes, so a client must read `status` again.
+- `channel.load_file {path, channel?, name?, bank?, program?}` gives channel
+  `channel` (an index; omitted: a new channel) the sound in the file at `path`
+  (absolute), the way the Browser opens it: audio (a Sampler), a SoundFont
+  preset (`bank` + `program`, else its lowest), an FL synth preset (`.fst`,
+  converted to LYNX's Synth) or a hosted plugin's `.lynxpreset`. A preset of
+  the plugin the channel already has only changes its state (restored into the
+  running instance); otherwise the channel becomes that plugin. A replaced
+  channel keeps its index, mixer track, volume, pan and identity. It needs the
+  project guard and is one undo step. The result has `channel`, `channelId`,
+  `kind` (`sampler`, `soundfont`, `synth` or `plugin`) and `name`.
+- `channel.save_preset {channel, name?, path?}` saves channel `channel`'s hosted
+  plugin with its whole current state as a `.lynxpreset`: to `path` (absolute,
+  `.lynxpreset`) or, with `name`, to `Presets/Plugins/<plugin>/<name>.lynxpreset`
+  in LYNX's settings folder, where the plugin window's Presets menu and the
+  Browser's "Plugin presets" list it. It takes the project guard like other
+  operations but only writes a file: no undo step, the revision stays. The
+  result has `path` and `channel`.
 
 These operations write files or change the view, so a client should run them
 only when its user asks.
