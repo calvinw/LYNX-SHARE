@@ -187,7 +187,7 @@ struct RemoteControl::Impl final : juce::Thread
                 { "historyError", engine.getRemoteHistoryError() },
                 { "capabilities", object ({ { "pluginParameters", true }, { "effects", true }, { "playlist", true },
                     { "instruments", true }, { "patterns", true }, { "projectDocument", true }, { "projectTransactions", true },
-                    { "deviceStateHash", true }, { "changePolling", true }, { "notesWhilePlaying", true },
+                    { "deviceStateHash", true }, { "changePolling", true }, { "notesWhilePlaying", true }, { "tracksWhilePlaying", true }, { "levelsWhilePlaying", true },
                     { "browserSelection", (bool) uiHooks().browserSelection } }) } });
         }
 
@@ -267,7 +267,7 @@ struct RemoteControl::Impl final : juce::Thread
                     { "maxRequestBytes", (int) maxMessage }, { "maxResponseBytes", (int) maxMessage },
                     { "authentication", "hmac-sha256-mutual" }, { "capabilities", status()["capabilities"] },
                     { "operations", juce::var ([] {
-                          juce::StringArray ops { "api.describe", "status", "changes", "session.inspect", "device.state", "project.read", "project.edit", "pattern.create", "pattern.clone", "pattern.set", "pattern.notes", "plugin.inspect", "effect.catalog", "instrument.catalog", "playlist.inspect", "tempo.set", "mixer.set", "channel.set", "channel.create", "instrument.replace", "pattern.replace_notes", "plugin.parameters_set", "effect.load", "effect.remove", "playlist.edit", "transport.play", "transport.stop", "transport.pause", "ui.select", "browser.selection", "project.save", "project.new", "channel.load_file", "channel.save_preset", "history.undo", "history.redo" };
+                          juce::StringArray ops { "api.describe", "status", "changes", "session.inspect", "device.state", "project.read", "project.edit", "pattern.create", "pattern.clone", "pattern.set", "pattern.notes", "plugin.inspect", "effect.catalog", "instrument.catalog", "playlist.inspect", "playlist.tracks", "tempo.set", "mixer.set", "channel.set", "channel.create", "instrument.replace", "pattern.replace_notes", "plugin.parameters_set", "effect.load", "effect.remove", "playlist.edit", "transport.play", "transport.stop", "transport.pause", "ui.select", "browser.selection", "project.save", "project.new", "channel.load_file", "channel.save_preset", "history.undo", "history.redo" };
                           if (extensionHandler())
                               ops.addArray (extensionOperations()); // (round 190np: --demo)
                           return ops;
@@ -539,7 +539,15 @@ struct RemoteControl::Impl final : juce::Thread
                         if (muted) channel.muted = m;
                     }
                 };
-                engine.editSongRemoteTransaction (change, cancelled);
+                // Levels, pans and mute switches carry no device state: while playing they take the UI's editSong
+                // path (one undo step), as moving a fader in the window does.
+                if (engine.getTransport().playing.load())
+                {
+                    if (engine.isRecording()) invalid ("Stop recording before changing levels");
+                    engine.editSong (change);
+                }
+                else
+                    engine.editSongRemoteTransaction (change, cancelled);
                 return object ({ { "index", index }, { "changed", true } });
             }
             if (op == "pattern.replace_notes")

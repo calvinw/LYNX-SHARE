@@ -196,11 +196,71 @@ juce::var inspect (const Song& song, const juce::var& args)
 }
 } // namespace
 
-bool isRemotePlaylistOperation (const juce::String& op) { return op == "playlist.inspect" || op == "playlist.edit"; }
+bool isRemotePlaylistOperation (const juce::String& op)
+{
+    return op == "playlist.inspect" || op == "playlist.edit" || op == "playlist.tracks";
+}
+
+namespace
+{
+// `playlist.tracks` (calvinw/LYNX-SHARE remote-api-ui): the mute switch and name of Playlist tracks - the track
+// header's LED, which the UI flips while playing. Track switches carry no device state, so during playback this takes
+// the UI's editSong path (one undo step); stopped, the guarded transaction.
+juce::var editTracks (AudioEngine& engine, const juce::var& args, const std::function<bool()>& cancelled)
+{
+    fields (args, { "tracks", "expectedProjectId", "expectedRevision", "expectedEpoch" });
+    if (engine.isRecording()) fail ("Stop recording before editing Playlist tracks");
+    const auto* input = args["tracks"].getArray();
+    if (input == nullptr || input->isEmpty() || input->size() > 128) fail ("tracks must contain between 1 and 128 entries");
+    struct TrackEdit { int index; bool setMuted; bool muted; bool setName; std::string name; };
+    std::vector<TrackEdit> edits;
+    for (const auto& value : *input)
+    {
+        fields (value, { "index", "muted", "name" });
+        TrackEdit e { (int) integer (value, "index", 0, remote_playlist::maxTrack), value.hasProperty ("muted"), false,
+                      value.hasProperty ("name"), {} };
+        if (e.setMuted) e.muted = boolean (value, "muted");
+        if (e.setName)
+        {
+            const auto n = string (value, "name");
+            if (n.length() > 256) fail ("name must be at most 256 characters");
+            e.name = n.toStdString();
+        }
+        if (! e.setMuted && ! e.setName) fail ("Each track entry needs muted and/or name");
+        edits.push_back (std::move (e));
+    }
+    const auto change = [edits] (Song& song) {
+        for (const auto& e : edits)
+        {
+            if ((int) song.playlistTracks.size() <= e.index) song.playlistTracks.resize ((std::size_t) e.index + 1);
+            auto& t = song.playlistTracks[(std::size_t) e.index];
+            if (e.setMuted) t.muted = e.muted;
+            if (e.setName) t.name = e.name;
+        }
+    };
+    if (engine.getTransport().playing.load())
+    {
+        if (cancelled && cancelled()) fail ("Remote operation cancelled before committing changes");
+        engine.editSong (change);
+    }
+    else
+        engine.editSongRemoteTransaction (change, cancelled);
+    juce::Array<juce::var> out;
+    const auto& song = engine.getSong();
+    for (const auto& e : edits)
+    {
+        const auto has = e.index < (int) song.playlistTracks.size();
+        out.add (object ({ { "index", e.index }, { "muted", has && song.playlistTracks[(std::size_t) e.index].muted },
+                           { "name", has ? text (song.playlistTracks[(std::size_t) e.index].name) : juce::String() } }));
+    }
+    return object ({ { "tracks", out }, { "whilePlaying", engine.getTransport().playing.load() } });
+}
+} // namespace
 
 juce::var dispatchRemotePlaylist (AudioEngine& engine, const juce::String& op, const juce::var& args, const std::function<bool()>& cancelled)
 {
     if (op == "playlist.inspect") return inspect (engine.getSong(), args);
+    if (op == "playlist.tracks") return editTracks (engine, args, cancelled);
     if (op != "playlist.edit") fail ("Unsupported Playlist operation");
     if (engine.getTransport().playing.load() || engine.isRecording()) fail ("Stop playback and recording before editing the Playlist");
     auto transaction = remote_playlist::apply (engine.getSong(), parseEdits (args));

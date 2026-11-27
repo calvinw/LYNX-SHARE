@@ -320,6 +320,15 @@ data. `api.describe` lists them when the running build has them.
   still requires the normal project guard. Changing the mode or the current
   pattern is view state: it creates no undo step, but it does advance the
   revision, so read `status` again before the next guarded edit.
+- `playlist.tracks {tracks: [{index, muted?, name?}, ...]}` sets Playlist
+  tracks' mute switch (the header LED: a muted track's clips are silent) and
+  name, 1 to 128 tracks per call, one undo step, with the project guard.
+  `playlist.inspect` reads them back. It works while the transport plays
+  (status `capabilities.tracksWhilePlaying`) through the UI's edit path. Solo
+  is FL's "mute every other track": a client sends those switches.
+- `channel.set` and `mixer.set` (volume, pan, mute, solo) also work while
+  playing (status `capabilities.levelsWhilePlaying`), like moving a fader in
+  the window.
 - `browser.selection {}` reports the file selected in the main Browser:
   `selected`, `path`, `name` and `kind` (`sample`, `soundfont`, `preset`,
   `plugin`, `folder`, `other`, or `none` when nothing is selected). It is view
