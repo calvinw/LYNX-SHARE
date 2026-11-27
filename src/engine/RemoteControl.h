@@ -43,6 +43,8 @@ public:
         // `channel.save_preset`: channel `channel`'s hosted plugin as a .lynxpreset (to `file`, else the plugin's
         // presets folder under `name`). Returns the file or throws std::runtime_error. Writes a file only: no undo step.
         std::function<juce::File (int channel, const juce::File& file, const juce::String& name)> savePreset;
+        // `browser.selection`: the file selected in the main Browser (an empty File when nothing is). View state only.
+        std::function<juce::File()> browserSelection;
     };
     static void setUiHooks (UiHooks hooks);
 

@@ -119,6 +119,11 @@ Every `pattern.notes` object contains `start`, `length`, `channel`, `key`,
 `chanceOne` and `expression`. `pattern.replace_notes` requires all these fields, including
 default values, and rejects unsupported fields. Read the complete notes before
 replacing them so an edit retains expression it does not intend to change.
+`pattern.replace_notes` also works while the transport plays (status
+`capabilities.notesWhilePlaying`, calvinw/LYNX-SHARE remote-api-ui): during playback
+it takes the piano roll's edit path, so the running loop hears the new notes at
+once; it is still one undo step and still needs the project guard. Other edits
+keep requiring stopped playback, and every edit requires stopped recording.
 `chance` is a probability in `0..1`, `velocityRange` is in `-1..1`,
 `chanceGroup` is a nonnegative integer, and `chanceOne` is a boolean. A true
 `chanceOne` flag is retained even when its chance group is currently zero.
@@ -315,6 +320,12 @@ data. `api.describe` lists them when the running build has them.
   still requires the normal project guard. Changing the mode or the current
   pattern is view state: it creates no undo step, but it does advance the
   revision, so read `status` again before the next guarded edit.
+- `browser.selection {}` reports the file selected in the main Browser:
+  `selected`, `path`, `name` and `kind` (`sample`, `soundfont`, `preset`,
+  `plugin`, `folder`, `other`, or `none` when nothing is selected). It is view
+  state: no project guard, no undo step. Pass `path` to `channel.load_file` to
+  load what the producer picked by ear. Status
+  `capabilities.browserSelection` says whether the running window offers it.
 - `ui.select {pattern?, channel?, pianoRoll?}` makes a pattern current, selects
   a channel in the Channel rack (both by index), and with `pianoRoll: true` opens
   the Piano roll on them. It needs no project guard and creates no undo step. A

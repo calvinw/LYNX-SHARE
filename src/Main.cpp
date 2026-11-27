@@ -4935,7 +4935,8 @@ public:
             },
             [this] (int channel, const juce::File& file, const juce::String& name) {
                 return lynx::savePresetForRemote (*engine, channel, file, name);
-            } });
+            },
+            [this] { return mainWindow != nullptr ? mainWindow->getContent().getBrowserForSnapshot().getSelectedFile() : juce::File(); } });
         lynx::remoteui::install ([this] (bool enabled) {
             remoteControl = nullptr;
             if (enabled)

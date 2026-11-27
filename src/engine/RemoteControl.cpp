@@ -187,7 +187,8 @@ struct RemoteControl::Impl final : juce::Thread
                 { "historyError", engine.getRemoteHistoryError() },
                 { "capabilities", object ({ { "pluginParameters", true }, { "effects", true }, { "playlist", true },
                     { "instruments", true }, { "patterns", true }, { "projectDocument", true }, { "projectTransactions", true },
-                    { "deviceStateHash", true }, { "changePolling", true } }) } });
+                    { "deviceStateHash", true }, { "changePolling", true }, { "notesWhilePlaying", true },
+                    { "browserSelection", (bool) uiHooks().browserSelection } }) } });
         }
 
         juce::var inspect()
@@ -266,7 +267,7 @@ struct RemoteControl::Impl final : juce::Thread
                     { "maxRequestBytes", (int) maxMessage }, { "maxResponseBytes", (int) maxMessage },
                     { "authentication", "hmac-sha256-mutual" }, { "capabilities", status()["capabilities"] },
                     { "operations", juce::var ([] {
-                          juce::StringArray ops { "api.describe", "status", "changes", "session.inspect", "device.state", "project.read", "project.edit", "pattern.create", "pattern.clone", "pattern.set", "pattern.notes", "plugin.inspect", "effect.catalog", "instrument.catalog", "playlist.inspect", "tempo.set", "mixer.set", "channel.set", "channel.create", "instrument.replace", "pattern.replace_notes", "plugin.parameters_set", "effect.load", "effect.remove", "playlist.edit", "transport.play", "transport.stop", "transport.pause", "ui.select", "project.save", "project.new", "channel.load_file", "channel.save_preset", "history.undo", "history.redo" };
+                          juce::StringArray ops { "api.describe", "status", "changes", "session.inspect", "device.state", "project.read", "project.edit", "pattern.create", "pattern.clone", "pattern.set", "pattern.notes", "plugin.inspect", "effect.catalog", "instrument.catalog", "playlist.inspect", "tempo.set", "mixer.set", "channel.set", "channel.create", "instrument.replace", "pattern.replace_notes", "plugin.parameters_set", "effect.load", "effect.remove", "playlist.edit", "transport.play", "transport.stop", "transport.pause", "ui.select", "browser.selection", "project.save", "project.new", "channel.load_file", "channel.save_preset", "history.undo", "history.redo" };
                           if (extensionHandler())
                               ops.addArray (extensionOperations()); // (round 190np: --demo)
                           return ops;
@@ -312,6 +313,23 @@ struct RemoteControl::Impl final : juce::Thread
                 engine.stop();
                 engine.seek (at);
                 return object ({ { "playing", false }, { "positionTicks", at } });
+            }
+            // The file selected in the Browser (view state: no guard, no undo step). Lets a client load "this one".
+            if (op == "browser.selection")
+            {
+                fields (args, {});
+                const auto& hooks = uiHooks();
+                if (! hooks.browserSelection) invalid ("The Browser selection is unavailable");
+                const auto file = hooks.browserSelection();
+                const auto selected = file != juce::File() && file.exists();
+                const auto ext = file.getFileExtension().toLowerCase();
+                const juce::String kind = ! selected ? "none" : file.isDirectory() ? "folder"
+                    : juce::StringArray { ".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff", ".wv" }.contains (ext) ? "sample"
+                    : (ext == ".sf2" || ext == ".sf3") ? "soundfont"
+                    : (ext == ".fst" || ext == ".gmsynth") ? "preset"
+                    : ext == ".lynxpreset" ? "plugin" : "other";
+                return object ({ { "selected", selected }, { "path", selected ? file.getFullPathName() : juce::String() },
+                                 { "name", selected ? file.getFileNameWithoutExtension() : juce::String() }, { "kind", kind } });
             }
             // View state, not project data: no undo step, no guard.
             if (op == "ui.select")
@@ -526,8 +544,8 @@ struct RemoteControl::Impl final : juce::Thread
             }
             if (op == "pattern.replace_notes")
             {
-                if (engine.getTransport().playing.load())
-                    invalid ("Stop playback before replacing pattern notes");
+                if (engine.isRecording())
+                    invalid ("Stop recording before replacing pattern notes");
                 const auto index = indexFor (args, s.patterns.size());
                 const auto* input = args["notes"].getArray();
                 if (input == nullptr || input->size() > 10000)
@@ -537,6 +555,19 @@ struct RemoteControl::Impl final : juce::Thread
                 for (const auto& value : *input)
                     notes.push_back (remote_notes::fromValue (value, s.channels.size()));
                 const auto count = (int) notes.size();
+                // While playing: the piano roll's path (editSong publishes a fresh Song to the audio thread; one undo
+                // step), so notes can be written into a running loop. Notes carry no device state, so the stopped-only
+                // transaction (which snapshots and fences hosted plugin states) is not needed for them.
+                if (engine.getTransport().playing.load())
+                {
+                    if (cancelled && cancelled()) throw RemoteError ("failed", "Remote operation cancelled before committing changes");
+                    engine.editSong ([index, notes = std::move (notes)] (Song& song) {
+                        auto& pattern = song.patterns[(std::size_t) index];
+                        pattern.notes = notes;
+                        pattern.sortNotes();
+                    });
+                    return object ({ { "index", index }, { "noteCount", count }, { "whilePlaying", true } });
+                }
                 engine.editSongRemoteTransaction ([index, notes = std::move (notes)] (Song& song) {
                     auto& pattern = song.patterns[(std::size_t) index];
                     pattern.notes = notes;
@@ -669,7 +700,8 @@ struct RemoteControl::Impl final : juce::Thread
         work->cancelled = true;
         const auto readOnly = work->op == "status" || work->op == "changes" || work->op == "api.describe" || work->op == "device.state"
             || work->op == "session.inspect" || work->op == "project.read" || work->op == "pattern.notes"
-            || work->op == "plugin.inspect" || work->op == "effect.catalog" || work->op == "instrument.catalog" || work->op == "playlist.inspect";
+            || work->op == "plugin.inspect" || work->op == "effect.catalog" || work->op == "instrument.catalog" || work->op == "playlist.inspect"
+            || work->op == "browser.selection";
         return failure (readOnly ? "LYNX read timed out; retry after checking the application"
                                 : "LYNX did not answer in time; the change may have run. Inspect the session before retrying",
                         readOnly ? "failed" : "uncertain", ! readOnly);
