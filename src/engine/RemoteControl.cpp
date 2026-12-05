@@ -111,12 +111,37 @@ RemoteControl::Extension& extensionHandler()
     return handler;
 }
 
+// RemoteControl::addOperations: the app's operations, by name, and the capabilities they bring
+std::vector<RemoteControl::Operation>& addedOperations()
+{
+    static std::vector<RemoteControl::Operation> ops;
+    return ops;
+}
+juce::StringArray& addedCapabilities()
+{
+    static juce::StringArray names;
+    return names;
+}
+const RemoteControl::Operation* addedOperation (const juce::String& op)
+{
+    for (const auto& o : addedOperations())
+        if (o.name == op) return &o;
+    return nullptr;
+}
+
 } // namespace
 
 void RemoteControl::setExtension (juce::StringArray operations, Extension handler)
 {
     extensionOperations() = std::move (operations);
     extensionHandler() = std::move (handler);
+}
+
+void RemoteControl::addOperations (std::vector<Operation> operations, juce::StringArray capabilities)
+{
+    for (auto& o : operations)
+        addedOperations().push_back (std::move (o));
+    addedCapabilities().addArray (capabilities);
 }
 
 struct RemoteControl::Impl final : juce::Thread
@@ -162,9 +187,14 @@ struct RemoteControl::Impl final : juce::Thread
                 { "currentPattern", s.currentPattern }, { "channelCount", (int) s.channels.size() },
                 { "patternCount", (int) s.patterns.size() }, { "canUndo", engine.canUndo() }, { "canRedo", engine.canRedo() },
                 { "historyError", engine.getRemoteHistoryError() },
-                { "capabilities", object ({ { "pluginParameters", true }, { "effects", true }, { "playlist", true },
-                    { "instruments", true }, { "patterns", true }, { "projectDocument", true }, { "projectTransactions", true },
-                    { "deviceStateHash", true }, { "changePolling", true } }) } });
+                { "capabilities", [] {
+                    auto caps = object ({ { "pluginParameters", true }, { "effects", true }, { "playlist", true },
+                        { "instruments", true }, { "patterns", true }, { "projectDocument", true }, { "projectTransactions", true },
+                        { "deviceStateHash", true }, { "changePolling", true } });
+                    for (const auto& name : addedCapabilities())
+                        caps.getDynamicObject()->setProperty (name, true);
+                    return caps;
+                }() } });
         }
 
         juce::var inspect()
@@ -225,6 +255,9 @@ struct RemoteControl::Impl final : juce::Thread
             if (op == "status") return status();
             if (extensionHandler() && extensionOperations().contains (op)) // (round 190np: --demo)
                 return extensionHandler() (op, args);
+            const auto* added = addedOperation (op);
+            if (added != nullptr && ! added->guarded)
+                return added->handler (args, cancelled);
             if (op == "device.state") return object ({ { "deviceStateHash", engine.remoteDeviceStateHash() } });
             if (op == "changes")
             {
@@ -246,6 +279,8 @@ struct RemoteControl::Impl final : juce::Thread
                           juce::StringArray ops { "api.describe", "status", "changes", "session.inspect", "device.state", "project.read", "project.edit", "pattern.create", "pattern.clone", "pattern.set", "pattern.notes", "plugin.inspect", "effect.catalog", "instrument.catalog", "playlist.inspect", "tempo.set", "mixer.set", "channel.set", "channel.create", "instrument.replace", "pattern.replace_notes", "plugin.parameters_set", "effect.load", "effect.remove", "playlist.edit", "transport.play", "transport.stop", "history.undo", "history.redo" };
                           if (extensionHandler())
                               ops.addArray (extensionOperations()); // (round 190np: --demo)
+                          for (const auto& o : addedOperations())
+                              ops.add (o.name);
                           return ops;
                       }()) } });
             if (op == "project.read") return projectControl.dispatch (op, args, cancelled);
@@ -284,7 +319,7 @@ struct RemoteControl::Impl final : juce::Thread
             if (op != "transport.play" && op != "transport.stop" && op != "tempo.set" && op != "mixer.set"
                 && op != "channel.set" && op != "pattern.replace_notes" && op != "history.undo" && op != "history.redo"
                 && ! isRemotePluginOperation (op) && ! isRemotePlaylistOperation (op) && ! isRemoteInstrumentOperation (op)
-                && ! isRemoteProjectOperation (op) && ! isRemotePatternOperation (op))
+                && ! isRemoteProjectOperation (op) && ! isRemotePatternOperation (op) && added == nullptr)
                 invalid ("Unsupported operation: " + op);
 
             // Every mutation is bound to the project and revision Remote actually observed. This also protects shared
@@ -305,6 +340,8 @@ struct RemoteControl::Impl final : juce::Thread
             if (args.hasProperty ("expectedDeviceStateHash") && (op == "history.undo" || op == "history.redo"))
                 if (! args["expectedDeviceStateHash"].isString() || args["expectedDeviceStateHash"].toString() != engine.remoteDeviceStateHash())
                     throw RemoteError ("changed", "A device changed since the observed history fence; undo was refused");
+            if (added != nullptr)
+                return added->handler (args, cancelled);
             if (isRemoteProjectOperation (op)) return projectControl.dispatch (op, args, cancelled);
             if (isRemotePluginOperation (op))
                 return dispatchRemotePlugin (engine, op, args, cancelled);
@@ -500,7 +537,8 @@ struct RemoteControl::Impl final : juce::Thread
                                 || work->op == "channel.create" || work->op == "instrument.replace"
                                 || work->op == "project.read" || work->op == "project.edit" || work->op == "device.state"
                                 || work->op == "playlist.edit"
-                                || isRemotePatternOperation (work->op);
+                                || isRemotePatternOperation (work->op)
+                                || (addedOperation (work->op) != nullptr && addedOperation (work->op)->slow);
         const auto deadline = juce::Time::getMillisecondCounterHiRes() + (longOperation ? 60000.0 : 5000.0);
         while (state->active && ! threadShouldExit() && juce::Time::getMillisecondCounterHiRes() < deadline)
             if (work->finished.wait (50))
@@ -508,7 +546,8 @@ struct RemoteControl::Impl final : juce::Thread
         work->cancelled = true;
         const auto readOnly = work->op == "status" || work->op == "changes" || work->op == "api.describe" || work->op == "device.state"
             || work->op == "session.inspect" || work->op == "project.read" || work->op == "pattern.notes"
-            || work->op == "plugin.inspect" || work->op == "effect.catalog" || work->op == "instrument.catalog" || work->op == "playlist.inspect";
+            || work->op == "plugin.inspect" || work->op == "effect.catalog" || work->op == "instrument.catalog" || work->op == "playlist.inspect"
+            || (addedOperation (work->op) != nullptr && addedOperation (work->op)->readOnly);
         return failure (readOnly ? "LYNX read timed out; retry after checking the application"
                                 : "LYNX did not answer in time; the change may have run. Inspect the session before retrying",
                         readOnly ? "failed" : "uncertain", ! readOnly);
