@@ -12198,6 +12198,29 @@ void MainComponent::importMidiFile (const juce::File& file, const MidiFileIo::Im
     showPanel (Panel::channelRack);
 }
 
+void MainComponent::newProjectForRemote (const juce::File& file) { startNewProject (makeNewProject(), file); }
+
+// (fork remote-api-ui) Remote Control's project.save: File › Save's write (the replaced version backed up, samples
+// collected), to `file` or the current document, without dialogs; waits for the write so its outcome is the answer.
+juce::File MainComponent::saveForRemote (juce::File file)
+{
+    if (file == juce::File())
+    {
+        if (currentFile == juce::File() || currentFile.isAChildOf (autosaveFolder()))
+            throw std::runtime_error ("This project has no file yet; give a path to save it");
+        file = currentFile;
+    }
+    file = ProjectFile::withProjectExtension (file);
+    finishPendingSave();
+    commitSongNotes();
+    writeProjectFile (file, {}, true);
+    const auto job = pendingSave;
+    finishPendingSave();
+    if (job != nullptr && ! job->ok)
+        throw std::runtime_error (job->error.toStdString());
+    return file;
+}
+
 void MainComponent::exportMidiFile()
 {
     // FL's File › Export › "MIDI file...": the arrangement's notes (or the current pattern's) as a Standard MIDI File

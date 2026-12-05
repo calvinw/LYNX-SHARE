@@ -56,6 +56,7 @@
 #include "core/SessionOps.h"
 #include "ui/ClipGridComponent.h"
 #include "ui/ArticulatorTools.h"
+#include "ui/RemoteExtras.h"
 #include "ui/ExternalDrag.h"
 #include "ui/LabelFont.h"
 #include "ui/SessionMixer.h"
@@ -6628,6 +6629,8 @@ public:
         lynx::applyRenderingChoice (*mainWindow); // (GPU rendering off: GDI; round 157a)
         lynx::startRenderingWatch();
         startupTrace.mark ("main window built");
+        // (fork remote-api-ui) this fork's Remote Control operations (ui/RemoteExtras.h)
+        lynx::remoteextras::install (*engine, [this] { return mainWindow != nullptr ? &mainWindow->getContent() : nullptr; });
         lynx::remoteui::install ([this] (bool enabled) {
             remoteControl = nullptr;
             if (enabled)
