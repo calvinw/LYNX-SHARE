@@ -1,5 +1,5 @@
 > [!NOTE]
-> **This is the `remote-api-ui` branch of a fork of [Ka1-S/LYNX-SHARE](https://github.com/Ka1-S/LYNX-SHARE).** It is
+> **This is the `remote-api-ui-2` branch (the default) of a fork of [Ka1-S/LYNX-SHARE](https://github.com/Ka1-S/LYNX-SHARE).** It is
 > upstream LYNX SHARE plus a few operations for its official Remote Control API (`lynx-control/1`), so an AI agent
 > can work with the project the way a producer does:
 >
