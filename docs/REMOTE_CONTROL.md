@@ -119,6 +119,11 @@ Every `pattern.notes` object contains `start`, `length`, `channel`, `key`,
 `chanceOne` and `expression`. `pattern.replace_notes` requires all these fields, including
 default values, and rejects unsupported fields. Read the complete notes before
 replacing them so an edit retains expression it does not intend to change.
+`pattern.replace_notes` also works while the transport plays (status
+`capabilities.notesWhilePlaying`, calvinw/LYNX-SHARE remote-api-ui): during playback
+it takes the piano roll's edit path, so the running loop hears the new notes at
+once; it is still one undo step and still needs the project guard. Other edits
+keep requiring stopped playback, and every edit requires stopped recording.
 `chance` is a probability in `0..1`, `velocityRange` is in `-1..1`,
 `chanceGroup` is a nonnegative integer, and `chanceOne` is a boolean. A true
 `chanceOne` flag is retained even when its chance group is currently zero.
@@ -301,6 +306,76 @@ Clients must establish ownership of the intended top step before issuing them.
 Device-state refusal checks apply only to these API history calls. Local
 undo/redo and History-window jumps retain normal native behavior after device
 changes, including while Remote Control is off.
+
+## View, transport and file operations
+
+These operations act on what the producer sees and on files, not on project
+data. `api.describe` lists them when the running build has them.
+
+- `transport.pause {}` stops playback and leaves the playhead where it was, so
+  the next `transport.play` resumes there. Like `transport.stop`, it needs no
+  project guard. The result has `playing: false` and `positionTicks`.
+- `transport.play` takes optional `mode` (`"song"` or `"pattern"`), `pattern`
+  (a pattern index, made current first) and `fromTicks` (where to start). It
+  still requires the normal project guard. Changing the mode or the current
+  pattern is view state: it creates no undo step, but it does advance the
+  revision, so read `status` again before the next guarded edit.
+- `playlist.tracks {tracks: [{index, muted?, name?}, ...]}` sets Playlist
+  tracks' mute switch (the header LED: a muted track's clips are silent) and
+  name, 1 to 128 tracks per call, one undo step, with the project guard.
+  `playlist.inspect` reads them back. It works while the transport plays
+  (status `capabilities.tracksWhilePlaying`) through the UI's edit path. Solo
+  is FL's "mute every other track": a client sends those switches.
+- `channel.set` and `mixer.set` (volume, pan, mute, solo) also work while
+  playing (status `capabilities.levelsWhilePlaying`), like moving a fader in
+  the window.
+- `browser.selection {}` reports the file selected in the main Browser:
+  `selected`, `path`, `name` and `kind` (`sample`, `soundfont`, `preset`,
+  `plugin`, `folder`, `other`, or `none` when nothing is selected). It is view
+  state: no project guard, no undo step. Pass `path` to `channel.load_file` to
+  load what the producer picked by ear. Status
+  `capabilities.browserSelection` says whether the running window offers it.
+- `ui.select {pattern?, channel?, pianoRoll?}` makes a pattern current, selects
+  a channel in the Channel rack (both by index), and with `pianoRoll: true` opens
+  the Piano roll on them. It needs no project guard and creates no undo step. A
+  pattern change advances the revision as above. The result has `currentPattern`.
+- `project.save {path?}` saves like File › Save: to the project's own file, or
+  to `path`, which must be absolute (`.lynx` is added when missing). A project
+  that has never been saved (or only exists as an autosave) needs a `path`. The
+  result has the saved `path`; a failure has code `failed` and the reason.
+- `project.new {path?}` starts LYNX's default new project, like File › New
+  without its dialog, and saves it to `path` when given (absolute, `.lynx`
+  added, and no file may exist there yet). It is refused with code `busy` while
+  the open project has unsaved changes, so it never discards work. The result
+  has `path` (empty when none was given) and the new `projectId`; the project
+  identity changes, so a client must read `status` again.
+- `channel.load_file {path, channel?, name?, bank?, program?}` gives channel
+  `channel` (an index; omitted: a new channel) the sound in the file at `path`
+  (absolute), the way the Browser opens it: audio (a Sampler), a SoundFont
+  preset (`bank` + `program`, else its lowest), an FL synth preset (`.fst`,
+  converted to LYNX's Synth) or a hosted plugin's `.lynxpreset`. A preset of
+  the plugin the channel already has only changes its state (restored into the
+  running instance); otherwise the channel becomes that plugin. A replaced
+  channel keeps its index, mixer track, volume, pan and identity. It needs the
+  project guard and is one undo step. The result has `channel`, `channelId`,
+  `kind` (`sampler`, `soundfont`, `synth` or `plugin`) and `name`.
+- `channel.save_preset {channel, name?, path?}` saves channel `channel`'s hosted
+  plugin with its whole current state as a `.lynxpreset`: to `path` (absolute,
+  `.lynxpreset`) or, with `name`, to `Presets/Plugins/<plugin>/<name>.lynxpreset`
+  in LYNX's settings folder, where the plugin window's Presets menu and the
+  Browser's "Plugin presets" list it. It takes the project guard like other
+  operations but only writes a file: no undo step, the revision stays. The
+  result has `path` and `channel`.
+
+These operations write files or change the view, so a client should run them
+only when its user asks.
+
+In the source, these operations live in `src/ui/RemoteExtras.cpp` and are added
+to the dispatcher with `RemoteControl::addOperations` (`src/engine/RemoteControl.h`):
+each one says whether it is an edit (it then passes the same project guard as
+the built-in edits), read-only, or slow. Only the `transport.play` options and
+the while-playing paths of `pattern.replace_notes`, `channel.set` and
+`mixer.set` are changes inside the core dispatcher.
 
 ## Independent example client
 
