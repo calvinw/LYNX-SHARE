@@ -354,6 +354,18 @@ struct RemoteControl::Impl final : juce::Thread
 
             if (op == "transport.play")
             {
+                // (fork remote-api-ui) Optional: switch Song/Pattern mode and the current pattern (view state, no undo
+                // step), and seek.
+                const auto mode = args.hasProperty ("mode") ? args["mode"].toString() : juce::String();
+                if (mode.isNotEmpty() && mode != "song" && mode != "pattern") invalid ("mode must be song or pattern");
+                const auto pattern = args.hasProperty ("pattern") ? (int) integer (args, "pattern", 0, (juce::int64) s.patterns.size() - 1) : -1;
+                if (mode.isNotEmpty() || pattern >= 0)
+                    engine.editSong ([&] (Song& song) {
+                        if (mode.isNotEmpty()) song.mode = mode == "song" ? PlayMode::song : PlayMode::pattern;
+                        if (pattern >= 0) song.currentPattern = pattern;
+                    }, false);
+                if (args.hasProperty ("fromTicks"))
+                    engine.seek ((double) integer (args, "fromTicks", 0, remote_notes::detail::maxTick));
                 engine.startPlayback();
                 return object ({ { "playing", engine.getTransport().playing.load() } });
             }
@@ -397,13 +409,16 @@ struct RemoteControl::Impl final : juce::Thread
                         if (muted) channel.muted = m;
                     }
                 };
-                engine.editSongRemoteTransaction (change, cancelled);
+                // (fork remote-api-ui) Levels, pans and mute switches carry no device state: while playing they take
+                // the UI's editSong path (one undo step), as moving a fader in the window does.
+                if (engine.getTransport().playing.load())
+                    engine.editSong (change);
+                else
+                    engine.editSongRemoteTransaction (change, cancelled);
                 return object ({ { "index", index }, { "changed", true } });
             }
             if (op == "pattern.replace_notes")
             {
-                if (engine.getTransport().playing.load())
-                    invalid ("Stop playback before replacing pattern notes");
                 const auto index = indexFor (args, s.patterns.size());
                 const auto* input = args["notes"].getArray();
                 if (input == nullptr || input->size() > 10000)
@@ -413,6 +428,19 @@ struct RemoteControl::Impl final : juce::Thread
                 for (const auto& value : *input)
                     notes.push_back (remote_notes::fromValue (value, s.channels.size()));
                 const auto count = (int) notes.size();
+                // (fork remote-api-ui) While playing: the piano roll's path (editSong publishes a fresh Song to the
+                // audio thread; one undo step), so notes can be written into a running loop. Notes carry no device
+                // state, so the stopped-only transaction (which snapshots and fences plugin states) is not needed.
+                if (engine.getTransport().playing.load())
+                {
+                    if (cancelled && cancelled()) throw RemoteError ("failed", "Remote operation cancelled before committing changes");
+                    engine.editSong ([index, notes = std::move (notes)] (Song& song) {
+                        auto& pattern = song.patterns[(std::size_t) index];
+                        pattern.notes = notes;
+                        pattern.sortNotes();
+                    });
+                    return object ({ { "index", index }, { "noteCount", count }, { "whilePlaying", true } });
+                }
                 engine.editSongRemoteTransaction ([index, notes = std::move (notes)] (Song& song) {
                     auto& pattern = song.patterns[(std::size_t) index];
                     pattern.notes = notes;
