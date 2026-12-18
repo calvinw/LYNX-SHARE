@@ -371,6 +371,11 @@ data. `api.describe` lists them when the running build has them.
   later channel reference is renumbered (notes, clips, automation targets,
   instrument tracks). The last channel cannot be deleted. One undo step, with
   the project guard; it works while playing.
+- `pattern.delete {index}` is the Pattern menu's Delete: the pattern goes with
+  its clips in every arrangement, and later pattern references are renumbered
+  (clips, pattern blocks, Loop Starter channels, the current pattern). Deleting
+  the last pattern leaves an empty "Pattern 1". One undo step, with the project
+  guard; it works while playing.
 - `browser.selection {}` reports the file selected in the main Browser:
   `selected`, `path`, `name` and `kind` (`sample`, `soundfont`, `preset`,
   `plugin`, `folder`, `other`, or `none` when nothing is selected). It is view
