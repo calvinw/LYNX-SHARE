@@ -352,6 +352,23 @@ data. `api.describe` lists them when the running build has them.
   `playlist.inspect` reads them back. It works while the transport plays
   (status `capabilities.tracksWhilePlaying`) through the UI's edit path. Solo
   is FL's "mute every other track": a client sends those switches.
+- Mixer routing (status `capabilities.mixerRouting`), each one undo step with
+  the project guard, also while playing:
+  - `mixer.inspect {all?}` (read-only): every mixer track in use (or all) with
+    `name`, `volume`, `pan`, `muted`, `solo`, `toMaster`, `masterLevel`,
+    `sends: [{to, level, pre, sidechainOnly}]`, `effects` (count) and the
+    `channels` that feed it.
+  - `mixer.track {index, name}` renames a mixer track (`""` restores the
+    default "Insert N" label).
+  - `mixer.route {from, to, enabled?, level?, pre?, only?, sidechain?}`: the
+    route from insert `from` into `to` (0 = Master). `enabled: false` removes
+    it; `level` is the route knob, 0..1.9031 (1 = a new route's level; an
+    existing route keeps its level unless given); `pre` makes a pre-fader send
+    (not to the Master); `only` drops `from`'s other routes (FL's "Route to this
+    track only"); `sidechain: true` is FL's "Sidechain to this track" (a
+    level-0 send, and the compressors/limiters/vocoders on `to` without a side
+    input listen to `from`; the result's `effectsListening` counts them). A
+    route that would make a loop is refused.
 - `channel.set` and `mixer.set` (volume, pan, mute, solo) also work while
   playing (status `capabilities.levelsWhilePlaying`), like moving a fader in
   the window.
