@@ -9,6 +9,7 @@
 //   project.save         File › Save without dialogs, to the current document or a path
 //   channel.load_file    a channel's sound from a sample / SoundFont / FL synth preset / .lynxpreset (guarded)
 //   channel.save_preset  a channel's hosted plugin saved as a .lynxpreset (guarded)
+//   channel.delete       the Channel rack's Delete: a channel with its notes and audio clips (guarded)
 //   playlist.tracks      Playlist tracks' on/off switch and name, also while playing (guarded)
 //   playlist.add_audio   files dropped on the Playlist as a Browser drag: samples become audio clips (guarded)
 // The core keeps in-place changes ("fork remote-api-ui"): transport.play's mode / pattern / fromTicks, channel.set /

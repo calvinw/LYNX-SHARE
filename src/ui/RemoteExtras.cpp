@@ -235,6 +235,20 @@ juce::var addAudio (AudioEngine& engine, const std::function<MainComponent*()>& 
     return object ({ { "clips", clips }, { "whilePlaying", engine.getTransport().playing.load() } });
 }
 
+// The Channel rack's Delete: Song::removeChannel drops the channel with its notes, rack loops and audio clips in
+// every arrangement, and renumbers every later channel reference (notes, clips, automation targets, instrument
+// tracks). The last channel stays, as in the rack. One undo step; also while playing (editsWhilePlaying).
+juce::var deleteChannel (AudioEngine& engine, const juce::var& args, const std::function<bool()>& cancelled)
+{
+    fields (args, { "index" });
+    const auto count = (juce::int64) engine.getSong().channels.size();
+    if (count <= 1) invalid ("The last channel cannot be deleted");
+    const auto index = (int) integer (args, "index", 0, count - 1);
+    const auto name = text (engine.getSong().channels[(std::size_t) index].name);
+    engine.editSongRemoteTransaction ([index] (Song& song) { song.removeChannel (index); }, cancelled);
+    return object ({ { "deleted", index }, { "name", name }, { "channels", (int) engine.getSong().channels.size() } });
+}
+
 // The track header's on/off switch and name. Track switches carry no device state, so during playback this takes the
 // UI's editSong path (one undo step); stopped, the guarded transaction.
 juce::var editTracks (AudioEngine& engine, const juce::var& args, const std::function<bool()>& cancelled)
@@ -321,6 +335,9 @@ void install (AudioEngine& engine, std::function<MainComponent*()> window)
     ops.push_back ({ "playlist.add_audio", [e, window] (const juce::var& args, const std::function<bool()>&) {
                         return addAudio (*e, window, args);
                     }, true, false, true });
+    ops.push_back ({ "channel.delete", [e] (const juce::var& args, const std::function<bool()>& cancelled) {
+                        return deleteChannel (*e, args, cancelled);
+                    }, true });
     ops.push_back ({ "playlist.tracks", [e] (const juce::var& args, const std::function<bool()>& cancelled) {
                         return editTracks (*e, args, cancelled);
                     }, true });

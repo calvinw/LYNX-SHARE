@@ -366,6 +366,11 @@ data. `api.describe` lists them when the running build has them.
   step, with the project guard; it works while playing. The result lists the
   new clips (`kind`, `track`, `startTicks`, `lengthTicks`, and `channel` /
   `channelName` for audio). Status `capabilities.playlistAudio`.
+- `channel.delete {index}` is the Channel rack's Delete: the channel goes with
+  its notes, rack loop points and audio clips (in every arrangement), and every
+  later channel reference is renumbered (notes, clips, automation targets,
+  instrument tracks). The last channel cannot be deleted. One undo step, with
+  the project guard; it works while playing.
 - `browser.selection {}` reports the file selected in the main Browser:
   `selected`, `path`, `name` and `kind` (`sample`, `soundfont`, `preset`,
   `plugin`, `folder`, `other`, or `none` when nothing is selected). It is view
