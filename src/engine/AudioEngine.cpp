@@ -8322,8 +8322,12 @@ std::optional<EffectSlot> AudioEngine::liveEffectSlot (int track, int slot)
 
 Song AudioEngine::snapshotForRemoteControl()
 {
-    if (getTransport().playing.load() || isRecording())
-        throw RemoteError ("busy", "Stop playback and recording before capturing opaque device state");
+    if (isRecording())
+        throw RemoteError ("busy", "Stop recording before capturing opaque device state");
+    // (fork remote-api-ui, editsWhilePlaying) While playing: the model as it is, hosted plugins with their last saved
+    // states (running ones drift as they play), so a snapshot and its hash stay put until the next edit.
+    if (getTransport().playing.load())
+        return song;
     // The model belongs to the message thread. Live state capture runs beside processing (no lock, as on JUCE's own
     // hosts); only a restore holds a hosted plugin's callback lock. Do not stop the audio callback while copying.
     auto snapshot = song;
@@ -8610,6 +8614,40 @@ juce::String AudioEngine::finishRemoteHistory (const std::optional<Song>& before
 
 bool AudioEngine::editSongRemoteTransaction (const std::function<void (Song&)>& stage, const std::function<bool()>& cancelled, bool preserveRuntimeIdentity)
 {
+    // (fork remote-api-ui, editsWhilePlaying) While the song plays, a remote edit takes the window's own path: editSong
+    // on the model, one undo step, published to the running engine, as a click in the Playlist or the Channel Rack is.
+    // Running plugins' states drift while they play, so they are not captured or fenced here; an edit that would
+    // rewrite a running hosted plugin's state (a preset restored in place, a remote undo of one) still waits for stop.
+    if (getTransport().playing.load() && ! isRecording() && ! juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown())
+    {
+        auto next = song;
+        if (cancelled && cancelled()) throw RemoteError ("failed", "Remote operation cancelled before committing changes");
+        stage (next);
+        if (cancelled && cancelled()) throw RemoteError ("failed", "Remote operation cancelled before committing changes");
+        if (ProjectFile::toJsonExact (song) == ProjectFile::toJsonExact (next)) return false;
+        if (preserveRuntimeIdentity) preserveRemoteTags (song, next);
+        const auto rewritesRunningState = [this] (const Song& after) {
+            for (const auto& c : after.channels)
+                if (c.instrument == InstrumentKind::plugin)
+                    for (const auto& prior : song.channels)
+                        if (prior.instance.id == c.instance.id && prior.instrument == InstrumentKind::plugin && prior.plugin.id == c.plugin.id
+                            && ! (prior.plugin.state == c.plugin.state))
+                            return true;
+            for (std::size_t t = 0; t < std::min (song.mixer.size(), after.mixer.size()); ++t)
+                for (const auto& e : after.mixer[t].effects)
+                    if (e.kind == EffectKind::plugin)
+                        for (const auto& prior : song.mixer[t].effects)
+                            if (prior.instance.id == e.instance.id && prior.kind == EffectKind::plugin && prior.plugin.id == e.plugin.id
+                                && ! (prior.plugin.state == e.plugin.state))
+                                return true;
+            return false;
+        };
+        if (rewritesRunningState (next))
+            throw RemoteError ("busy", "Stop playback before restoring a running plugin's saved state");
+        validateRemoteStates (next);
+        editSong ([&] (Song& current) { current = std::move (next); });
+        return true;
+    }
     if (getTransport().playing.load() || isRecording() || juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown())
         throw RemoteError ("busy", "Stop playback/recording and finish the current gesture before remote edits");
     // Staging, serialization and publication stay off the audio-device lock. A hosted state restore holds only that

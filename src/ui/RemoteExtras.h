@@ -10,8 +10,11 @@
 //   channel.load_file    a channel's sound from a sample / SoundFont / FL synth preset / .lynxpreset (guarded)
 //   channel.save_preset  a channel's hosted plugin saved as a .lynxpreset (guarded)
 //   playlist.tracks      Playlist tracks' on/off switch and name, also while playing (guarded)
-// The core keeps three in-place changes (engine/RemoteControl.cpp, "fork remote-api-ui"): transport.play's mode /
-// pattern / fromTicks, and channel.set / mixer.set and pattern.replace_notes while playing.
+//   playlist.add_audio   files dropped on the Playlist as a Browser drag: samples become audio clips (guarded)
+// The core keeps in-place changes ("fork remote-api-ui"): transport.play's mode / pattern / fromTicks, channel.set /
+// mixer.set and pattern.replace_notes while playing (engine/RemoteControl.cpp), and every other edit while playing
+// (editsWhilePlaying: AudioEngine::editSongRemoteTransaction / snapshotForRemoteControl, RemoteProjectControl,
+// RemotePluginControl's live knob turns, history.undo / redo as the window's Cmd+Z).
 
 #include <functional>
 

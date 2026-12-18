@@ -450,13 +450,18 @@ struct RemoteControl::Impl final : juce::Thread
             }
             if (op == "history.undo" || op == "history.redo")
             {
-                if (engine.getTransport().playing.load())
-                    invalid ("Stop playback before changing history");
                 const auto undo = op == "history.undo";
                 const auto available = undo ? engine.canUndo() : engine.canRedo();
                 if (available)
                 {
-                    if (undo) engine.undoRemoteControl (cancelled); else engine.redoRemoteControl (cancelled);
+                    // (fork remote-api-ui, editsWhilePlaying) While playing: the window's Cmd+Z / Cmd+Shift+Z, without
+                    // the stopped-only device-state fence (running plugins drift as they play).
+                    if (engine.getTransport().playing.load())
+                    {
+                        if (cancelled && cancelled()) throw RemoteError ("failed", "Remote undo cancelled before changing history");
+                        if (undo) engine.undo(); else engine.redo();
+                    }
+                    else if (undo) engine.undoRemoteControl (cancelled); else engine.redoRemoteControl (cancelled);
                 }
                 return object ({ { "changed", available }, { "canUndo", engine.canUndo() }, { "canRedo", engine.canRedo() } });
             }

@@ -17561,6 +17561,37 @@ void PlaylistComponent::filesDropped (const juce::StringArray& files, int x, int
     place.point = juce::Point<int> (x, y);
     const auto channelsBefore = engine.getSong().channels.size();
     placeFiles (files, place);
+    autoWarpDroppedChannels (channelsBefore);
+}
+
+// (fork remote-api-ui) playlist.add_audio: files placed as a Browser drag onto the clip area at (track, start) places
+// them (audio clips, MIDI files as pattern clips, video), with the drop's auto-warp; not on a header, no clip replaced.
+// `reuse`: a sample that already has an audio-clip channel plays through it (the clip is another clip of that channel).
+void PlaylistComponent::placeFilesForRemote (const juce::StringArray& files, int track, std::int64_t start, bool reuse)
+{
+    const auto channelsBefore = engine.getSong().channels.size();
+    if (reuse && std::all_of (files.begin(), files.end(), [] (const juce::String& f) {
+            return SampleLibrary::isSampleFile (juce::File (f)) && ! videotracks::isVideoFile (juce::File (f)); }))
+    {
+        const AudioEngine::UndoGesture dropStarts (engine, AudioEngine::UndoGesture::begin);
+        auto at = juce::jmax (0, track);
+        for (const auto& f : files)
+            if (addAudioClip (engine, juce::File (f), juce::jmax<std::int64_t> (0, start), at, true, simpleHeaders))
+                ++at;
+        const AudioEngine::UndoGesture dropEnds (engine, AudioEngine::UndoGesture::end);
+    }
+    else
+    {
+        FilesPlace place;
+        place.track = juce::jmax (0, track);
+        place.start = juce::jmax<std::int64_t> (0, start);
+        placeFiles (files, place);
+    }
+    autoWarpDroppedChannels (channelsBefore);
+}
+
+void PlaylistComponent::autoWarpDroppedChannels (std::size_t channelsBefore)
+{
     // round 190ug (owner decision; Live's Auto-Warp, core/ClipWarp.h): the audio channels this drop made follow the tempo
     if (clipwarp::dropAutoWarps (layoutstyle::current()))
     {

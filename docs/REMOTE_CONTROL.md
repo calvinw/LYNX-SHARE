@@ -122,8 +122,10 @@ replacing them so an edit retains expression it does not intend to change.
 `pattern.replace_notes` also works while the transport plays (status
 `capabilities.notesWhilePlaying`, calvinw/LYNX-SHARE remote-api-ui): during playback
 it takes the piano roll's edit path, so the running loop hears the new notes at
-once; it is still one undo step and still needs the project guard. Other edits
-keep requiring stopped playback, and every edit requires stopped recording.
+once; it is still one undo step and still needs the project guard. On builds
+whose status reports `capabilities.editsWhilePlaying` every other edit works
+while playing too (see "Edits while playing" below); otherwise they require
+stopped playback. Every edit requires stopped recording.
 `chance` is a probability in `0..1`, `velocityRange` is in `-1..1`,
 `chanceGroup` is a nonnegative integer, and `chanceOne` is a boolean. A true
 `chanceOne` flag is retained even when its chance group is currently zero.
@@ -307,6 +309,30 @@ Device-state refusal checks apply only to these API history calls. Local
 undo/redo and History-window jumps retain normal native behavior after device
 changes, including while Remote Control is off.
 
+## Edits while playing (calvinw/LYNX-SHARE remote-api-ui)
+
+When status reports `capabilities.editsWhilePlaying`, guarded edits no longer
+wait for playback to stop: `project.read` / `project.edit`, `pattern.*`,
+`playlist.edit`, `channel.create`, `instrument.replace`, `effect.load` /
+`effect.remove`, `tempo.set`, `channel.load_file` and the rest take the
+window's own edit path while the transport runs, as a click in the Playlist
+or the Channel rack does: one undo step each, published to the running engine,
+with the same project guard. Differences from a stopped edit:
+
+- Running hosted plugins' states are not captured while playing (they drift as
+  they play), so snapshots and `project.read` show their last saved state and
+  the device-state fence is not applied.
+- `plugin.parameters_set` on a hosted plugin turns its knobs on the running
+  instance, like turning them in its own window: heard at once, kept by the
+  next save, **not** an undo step (the result says `undoable: false`). Native
+  effects' parameters remain normal undo steps.
+- An edit that would rewrite a running hosted plugin's saved state in place
+  (a `.lynxpreset` loaded onto a channel that already runs that plugin) is
+  refused with `busy` until playback stops.
+- `history.undo` / `history.redo` act as the window's Cmd+Z / Cmd+Shift+Z.
+
+Recording still refuses every edit.
+
 ## View, transport and file operations
 
 These operations act on what the producer sees and on files, not on project
@@ -329,6 +355,17 @@ data. `api.describe` lists them when the running build has them.
 - `channel.set` and `mixer.set` (volume, pan, mute, solo) also work while
   playing (status `capabilities.levelsWhilePlaying`), like moving a fader in
   the window.
+- `playlist.add_audio {path? | paths?, track, startTicks?, reuse?}` drops
+  files on the Playlist exactly as a drag from the Browser onto the clip area
+  at that track and time does: a sample becomes an **audio clip** (an
+  audio-clip channel plays it; the clip is the sample's own length at the
+  project tempo, with the drop's auto-warp when that option is on), a MIDI
+  file becomes pattern clips, a video a video clip; several files go on
+  consecutive tracks. `reuse: true` plays a sample that already has an
+  audio-clip channel through it instead of a new channel per drop. One undo
+  step, with the project guard; it works while playing. The result lists the
+  new clips (`kind`, `track`, `startTicks`, `lengthTicks`, and `channel` /
+  `channelName` for audio). Status `capabilities.playlistAudio`.
 - `browser.selection {}` reports the file selected in the main Browser:
   `selected`, `path`, `name` and `kind` (`sample`, `soundfont`, `preset`,
   `plugin`, `folder`, `other`, or `none` when nothing is selected). It is view

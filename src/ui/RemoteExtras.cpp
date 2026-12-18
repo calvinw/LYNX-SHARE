@@ -162,7 +162,6 @@ juce::var saveProject (const std::function<MainComponent*()>& window, const juce
 juce::var loadFile (AudioEngine& engine, const juce::var& args)
 {
     fields (args, { "path", "channel", "name", "bank", "program" });
-    if (engine.getTransport().playing.load()) throw RemoteError ("busy", "Stop playback before loading a sound");
     const auto file = absoluteFile (args, "path");
     if (file == juce::File()) invalid ("path is required");
     const auto& s = engine.getSong();
@@ -186,6 +185,54 @@ juce::var savePreset (AudioEngine& engine, const juce::var& args)
     if (file == juce::File() && name.trim().isEmpty()) invalid ("give a name or a path");
     const auto saved = failing ([&] { return savePresetForRemote (engine, channel, file, name); });
     return object ({ { "path", saved.getFullPathName() }, { "channel", channel } });
+}
+
+// Files dropped on the Playlist as a Browser drag drops them: a sample becomes an audio clip (an audio-clip channel
+// plays it; the clip is the sample's own length at the project tempo), a MIDI file pattern clips, a video a video clip.
+// Works while playing (the window's editSong path, one undo step).
+juce::var addAudio (AudioEngine& engine, const std::function<MainComponent*()>& window, const juce::var& args)
+{
+    fields (args, { "path", "paths", "track", "startTicks", "reuse" });
+    juce::StringArray files;
+    if (args.hasProperty ("path")) files.add (absoluteFile (args, "path").getFullPathName());
+    if (const auto* list = args["paths"].getArray())
+    {
+        if (list->size() > 64) invalid ("paths may hold at most 64 files");
+        for (const auto& p : *list)
+        {
+            if (! p.isString() || ! juce::File::isAbsolutePath (p.toString())) invalid ("paths must be absolute");
+            files.add (p.toString());
+        }
+    }
+    else if (args.hasProperty ("paths")) invalid ("paths must be an array of absolute paths");
+    if (files.isEmpty()) invalid ("give path or paths");
+    for (const auto& f : files)
+        if (! juce::File (f).existsAsFile()) invalid ("No such file: " + f);
+    const auto track = (int) integer (args, "track", 0, remote_playlist::maxTrack);
+    const auto start = args.hasProperty ("startTicks") ? (std::int64_t) integer (args, "startTicks", 0, (juce::int64) 1 << 40) : 0;
+    const auto reuse = args.hasProperty ("reuse") && boolean (args, "reuse");
+    auto& w = windowOf (window, "Dropping on the Playlist");
+    const auto before = engine.getSong().playlist.size();
+    w.getPlaylistForSnapshot().placeFilesForRemote (files, track, start, reuse);
+    const auto& song = engine.getSong();
+    juce::Array<juce::var> clips;
+    for (auto i = before; i < song.playlist.size(); ++i)
+    {
+        const auto& c = song.playlist[i];
+        const juce::String kind = c.kind == ClipKind::audio ? "audio" : c.kind == ClipKind::pattern ? "pattern" : "other";
+        auto clip = object ({ { "index", (int) i }, { "kind", kind }, { "track", c.track }, { "startTicks", (juce::int64) c.start },
+                              { "lengthTicks", (juce::int64) c.length } });
+        if (c.kind == ClipKind::audio && c.channel >= 0 && c.channel < (int) song.channels.size())
+        {
+            clip.getDynamicObject()->setProperty ("channel", c.channel);
+            clip.getDynamicObject()->setProperty ("channelName", text (song.channels[(std::size_t) c.channel].name));
+        }
+        if (c.kind == ClipKind::pattern && c.pattern >= 0 && c.pattern < (int) song.patterns.size())
+            clip.getDynamicObject()->setProperty ("pattern", text (song.patterns[(std::size_t) c.pattern].name));
+        clips.add (clip);
+    }
+    if (clips.isEmpty()) invalid ("Nothing was placed: LYNX does not take these files on the Playlist");
+    return object ({ { "clips", clips }, { "whilePlaying", engine.getTransport().playing.load() } });
 }
 
 // The track header's on/off switch and name. Track switches carry no device state, so during playback this takes the
@@ -271,10 +318,15 @@ void install (AudioEngine& engine, std::function<MainComponent*()> window)
     ops.push_back ({ "channel.save_preset", [e] (const juce::var& args, const std::function<bool()>&) {
                         return savePreset (*e, args);
                     }, true, false, true });
+    ops.push_back ({ "playlist.add_audio", [e, window] (const juce::var& args, const std::function<bool()>&) {
+                        return addAudio (*e, window, args);
+                    }, true, false, true });
     ops.push_back ({ "playlist.tracks", [e] (const juce::var& args, const std::function<bool()>& cancelled) {
                         return editTracks (*e, args, cancelled);
                     }, true });
-    // notesWhilePlaying / levelsWhilePlaying: the core's in-place changes (engine/RemoteControl.cpp); the rest are here.
-    RemoteControl::addOperations (std::move (ops), { "notesWhilePlaying", "tracksWhilePlaying", "levelsWhilePlaying", "browserSelection" });
+    // notesWhilePlaying / levelsWhilePlaying / editsWhilePlaying: the core's in-place changes (engine/RemoteControl.cpp,
+    // AudioEngine::editSongRemoteTransaction, RemoteProjectControl, RemotePluginControl); the rest are here.
+    RemoteControl::addOperations (std::move (ops), { "notesWhilePlaying", "tracksWhilePlaying", "levelsWhilePlaying", "browserSelection", "editsWhilePlaying",
+                                                     "playlistAudio" });
 }
 } // namespace lynx::remoteextras

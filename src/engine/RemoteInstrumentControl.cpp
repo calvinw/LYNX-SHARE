@@ -56,8 +56,8 @@ void checkCommit (AudioEngine& engine, const juce::var& args, const std::functio
         || (juce::int64) args["expectedRevision"] < 0
         || (std::uint64_t) (juce::int64) args["expectedRevision"] != engine.getSongStamp())
         invalid ("The project changed while preparing the instrument; inspect it again");
-    if (engine.getTransport().playing.load() || engine.isRecording())
-        invalid ("Stop playback and recording before editing instruments");
+    if (engine.isRecording())
+        invalid ("Stop recording before editing instruments"); // (fork remote-api-ui, editsWhilePlaying: not playback)
 }
 juce::var catalog (AudioEngine& engine, const juce::var& args)
 {
@@ -138,7 +138,7 @@ juce::var dispatchRemoteInstrument (AudioEngine& engine, const juce::String& ope
 {
     jassert (juce::MessageManager::getInstance()->isThisTheMessageThread());
     if (operation == "instrument.catalog") return catalog (engine, args);
-    if (engine.getTransport().playing.load() || engine.isRecording()) invalid ("Stop playback and recording before editing instruments");
+    if (engine.isRecording()) invalid ("Stop recording before editing instruments"); // (fork remote-api-ui, editsWhilePlaying: not playback)
     if (operation == "channel.create" || operation == "instrument.replace") return edit (engine, operation, args, cancelled);
     invalid ("Unsupported instrument operation");
 }

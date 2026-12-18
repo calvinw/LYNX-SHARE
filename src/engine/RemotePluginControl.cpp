@@ -34,7 +34,7 @@ void checkCommit (AudioEngine& engine, const juce::var& args, const std::functio
         || (juce::int64) args["expectedRevision"] < 0
         || (std::uint64_t) (juce::int64) args["expectedRevision"] != engine.getSongStamp())
         invalid ("The project changed while preparing the plugin; inspect it again");
-    if (engine.getTransport().playing.load() || engine.isRecording()) invalid ("Stop playback and recording before editing plugins");
+    if (engine.isRecording()) invalid ("Stop recording before editing plugins"); // (fork remote-api-ui, editsWhilePlaying: not playback)
 }
 void fields (const juce::var& value, std::initializer_list<const char*> allowed)
 {
@@ -346,6 +346,14 @@ juce::var setParameters (AudioEngine& engine, const juce::var& args, const std::
         changes.push_back (change);
     }
     checkCancelled (cancelled);
+    // (fork remote-api-ui, editsWhilePlaying) While playing, a hosted plugin's knobs turn on the running instance, as a
+    // turn in its own window does: heard at once, kept by the next save, not an undo step (it has no staging to verify).
+    if (isHosted && engine.getTransport().playing.load())
+    {
+        for (const auto& change : changes)
+            live->set (change.index, change.value);
+        return object ({ { "target", t.value() }, { "changed", (int) changes.size() }, { "whilePlaying", true }, { "undoable", false } });
+    }
     if (isHosted)
     {
         auto ref = pluginRef (song, t);
@@ -503,7 +511,7 @@ juce::var dispatchRemotePlugin (AudioEngine& engine, const juce::String& operati
     jassert (juce::MessageManager::getInstance()->isThisTheMessageThread());
     if (operation == "plugin.inspect") return inspect (engine, args);
     if (operation == "effect.catalog") return catalog (engine, args);
-    if (engine.getTransport().playing.load() || engine.isRecording()) invalid ("Stop playback and recording before editing plugins");
+    if (engine.isRecording()) invalid ("Stop recording before editing plugins"); // (fork remote-api-ui, editsWhilePlaying: not playback)
     if (operation == "plugin.parameters_set") return setParameters (engine, args, cancelled);
     if (operation == "effect.load") return load (engine, args, cancelled);
     if (operation == "effect.remove") return remove (engine, args, cancelled);

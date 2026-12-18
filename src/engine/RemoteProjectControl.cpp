@@ -51,8 +51,9 @@ juce::var RemoteProjectControl::dispatch (const juce::String& operation, const j
 {
     jassert (juce::MessageManager::getInstance()->isThisTheMessageThread());
     checkCancelled (cancelled);
-    if (engine.getTransport().playing.load() || engine.isRecording())
-        throw RemoteError ("busy", "Stop playback and recording before full project snapshots or edits");
+    // (fork remote-api-ui, editsWhilePlaying) reads and edits also while playing; see AudioEngine::editSongRemoteTransaction
+    if (engine.isRecording())
+        throw RemoteError ("busy", "Stop recording before full project snapshots or edits");
     const auto revision = engine.getSongStamp();
     const auto project = engine.getSong().projectId;
     snapshots.erase (std::remove_if (snapshots.begin(), snapshots.end(), [&] (const auto& snapshot) {

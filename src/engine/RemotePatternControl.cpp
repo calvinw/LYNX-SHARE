@@ -49,7 +49,7 @@ juce::var dispatchRemotePattern (AudioEngine& engine, const juce::String& operat
 {
     jassert (juce::MessageManager::getInstance()->isThisTheMessageThread());
     if (! isRemotePatternOperation (operation)) invalid ("Unsupported pattern operation");
-    if (engine.getTransport().playing.load() || engine.isRecording()) invalid ("Stop playback and recording before editing patterns");
+    if (engine.isRecording()) invalid ("Stop recording before editing patterns"); // (fork remote-api-ui, editsWhilePlaying: not playback)
     if (operation == "pattern.clone") fields (args, { "index", "name", "expectedProjectId", "expectedRevision", "expectedEpoch" });
     else fields (args, { "index", "name", "lengthTicks", "expectedProjectId", "expectedRevision", "expectedEpoch" });
     const auto create = operation == "pattern.create";

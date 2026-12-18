@@ -202,7 +202,7 @@ juce::var dispatchRemotePlaylist (AudioEngine& engine, const juce::String& op, c
 {
     if (op == "playlist.inspect") return inspect (engine.getSong(), args);
     if (op != "playlist.edit") fail ("Unsupported Playlist operation");
-    if (engine.getTransport().playing.load() || engine.isRecording()) fail ("Stop playback and recording before editing the Playlist");
+    if (engine.isRecording()) fail ("Stop recording before editing the Playlist"); // (fork remote-api-ui, editsWhilePlaying: not playback)
     auto transaction = remote_playlist::apply (engine.getSong(), parseEdits (args));
     const auto changed = transaction.song.playlist != engine.getSong().playlist;
     if (changed)

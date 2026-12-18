@@ -1089,7 +1089,9 @@ private:
         std::optional<juce::Point<int>> point; // a drop's point (a sample dropped on an audio clip replaces its sample)
     };
     void placeFiles (const juce::StringArray& files, const FilesPlace& place);
+    void autoWarpDroppedChannels (std::size_t channelsBefore);
 public:
+    void placeFilesForRemote (const juce::StringArray& files, int track, std::int64_t start, bool reuse = false); // (fork remote-api-ui)
     juce::PopupMenu markerMenuForSnapshot (int index) { return markerMenu (index, 0); }
 private:
 public:
