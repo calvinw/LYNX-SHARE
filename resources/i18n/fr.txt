@@ -7846,6 +7846,7 @@ countries: fr be ch ca lu
 "Recording position" = "Point d'enregistrement"
 "Pre effects" = "Avant les effets"
 "Post effects, pre fader" = "Après les effets, avant le fader"
+"Post fader" = "Après le fader"
 "Dump to audio editor" = "Envoyer vers l'éditeur audio"
 "Audio logger is empty" = "Le journal audio est vide"
 "The audio logger doesn't contain any audio at the moment" = "Le journal audio ne contient aucun son pour le moment"

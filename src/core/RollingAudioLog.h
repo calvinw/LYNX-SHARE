@@ -33,7 +33,8 @@ public:
     enum class Position
     {
         preEffects,  // the Master's input, before its effects
-        postEffects  // after the effects and the track EQ, before the fader
+        postEffects, // after the effects and the track EQ, before the fader
+        postFader    // (remote-api-ui) what leaves the Master: after its fader, pan and mute (opt-in)
     };
 
     static constexpr int defaultSeconds = 60;
@@ -75,18 +76,32 @@ public:
     // False when there is nothing above the silence level ("the logger is empty").
     bool dump (Dump& out);
 
+    // (remote-api-ui, Remote Control listen.start last_seconds) The newest `maxFrames` frames of the current recording
+    // position only (the audio logged since the position last changed), oldest first, without the exact zeros at the
+    // start of the ring that was never filled. Copies only what it returns. The log is not cleared and keeps logging.
+    struct Latest
+    {
+        std::vector<float> left, right;
+        double rate = 0.0;
+        Position position = Position::postEffects;
+        std::size_t available = 0; // frames of this position the ring holds (before the maxFrames cut)
+        std::size_t lost = 0;      // lostFrames() at the copy
+        bool enabled = false;
+    };
+    void latest (std::size_t maxFrames, Latest& out);
+
     // --- audio thread ---
     // `r` may equal `l` (mono). `at` says where in the Master's chain the caller stands.
     void push (Position at, const float* l, const float* r, int n) noexcept
     {
         if (! active.load (std::memory_order_relaxed) || position.load (std::memory_order_relaxed) != at)
             return;
-        pushBlock (l, r, n);
+        pushBlock (at, l, r, n);
     }
 
 private:
-    void pushBlock (const float* l, const float* r, int n) noexcept;
-    void store (const float* l, const float* r, std::size_t n) noexcept;
+    void pushBlock (Position at, const float* l, const float* r, int n) noexcept;
+    void store (Position at, const float* l, const float* r, std::size_t n) noexcept;
     void reallocate (std::size_t frames, bool keep);
     void stopWriter() noexcept;
     void startWriter() noexcept;
@@ -102,12 +117,16 @@ private:
     std::unique_ptr<float[]> spill;
     std::size_t spillCapacity = 0;
     std::size_t spillUsed = 0;
+    Position spillAt = Position::postEffects; // (the position the spill's frames were taken at)
     // owned by the writer while `writable`, by the control side otherwise
     std::unique_ptr<float[]> samples; // interleaved left / right
     std::size_t capacity = 0;         // frames
     std::size_t head = 0;             // the frame written next
     std::int64_t silentFrames = 0;
     std::int64_t silenceLimit = 0;
+    // (remote-api-ui) frames stored since the position last changed / since the ring was made (both may pass capacity)
+    std::size_t segmentFrames = 0, filledFrames = 0;
+    Position storedAt = Position::postEffects;
 
     mutable std::mutex control;
     bool enabled = false;

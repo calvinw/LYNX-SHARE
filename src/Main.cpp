@@ -1500,6 +1500,24 @@ public:
             return;
         }
 
+        if (args.contains ("--listentest"))
+        {
+            // LYNX --listentest report.txt (fork remote-api-ui): live listening (Remote Control listen.*) against the output of
+            // a stand-in audio device: loop passes, seconds, history, failures (engine/ListenSelfTest.cpp). No window.
+            const auto i = args.indexOf ("--listentest");
+            const juce::File report (args[i + 1].unquoted());
+            juce::String text;
+            const auto result = lynx::AudioEngine::listenSelfTest ([&text, report] (const juce::String& line) {
+                text << line << "\n";
+                report.replaceWithText (text + "(running)\n");
+            });
+            text << "listen=" << result << "\nresult=" << (result.startsWith ("OK") ? "OK" : "FAILED") << "\n";
+            report.replaceWithText (text);
+            setApplicationReturnValue (result.startsWith ("OK") ? 0 : 1);
+            quit();
+            return;
+        }
+
         if (args.contains ("--shortexportstress"))
         {
             // LYNX --shortexportstress report.txt [count] [--seed N] [--no-realtime] [--plugin file] (round 190hn, issue #138): `count`
@@ -7285,6 +7303,7 @@ public:
         lynx::remoteui::shutdown();
         lynx::closeModalWindows(); // (round 190rf: a call-out box or dialog still open goes before the UI and the engine)
         remoteControl = nullptr; // cancels queued control work before its engine and UI go
+        lynx::remoteextras::uninstall(); // (fork remote-api-ui: a listen job ends before the engine goes)
         quitMark ("quit: window state saved, remote control closed");
         mainWindow = nullptr; // the UI goes before the engine
         quitMark ("quit: main window deleted");

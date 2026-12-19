@@ -7846,6 +7846,7 @@ countries: ru by kz
 "Recording position" = "Точка записи"
 "Pre effects" = "До эффектов"
 "Post effects, pre fader" = "После эффектов, до фейдера"
+"Post fader" = "После фейдера"
 "Dump to audio editor" = "Передать в аудиоредактор"
 "Audio logger is empty" = "Аудиолог пуст"
 "The audio logger doesn't contain any audio at the moment" = "В аудиологе сейчас нет звука"

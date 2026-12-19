@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "core/AudioCapture.h"
+#include "core/LiveListen.h"
 #include "core/MasterLoudness.h"
 #include "core/RollingAudioLog.h"
 #include "core/Song.h"
@@ -169,6 +170,8 @@ public:
     // the real-time bounce's tap (round 165c): the Master while the song plays, during Export › "Render through the
     // hardware in real time"
     AudioCapture bounceTap;
+    // (remote-api-ui) live listening, Remote Control listen.*: the Master after its fader, as logTap
+    LiveListen listen;
     // the Master's loudness readout (round 190am): Mixer menu > "Loudness meter beside the Master", off by default
     MasterLoudness loudness;
 

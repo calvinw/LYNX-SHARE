@@ -1433,6 +1433,8 @@ public:
     // length and adding up to the mix, group effects and multi-output inserts in "one per mixer insert", the delay
     // compensation's trim on and off. "OK (...)" or "ERROR ...". `log` receives a line per check.
     static juce::String exportParitySelfTest (const std::function<void (const juce::String&)>& log = {});
+    // (remote-api-ui) live listening against the output of a stand-in device (engine/ListenSelfTest.cpp, LYNX --listentest)
+    static juce::String listenSelfTest (const std::function<void (const juce::String&)>& log = {});
     // Round 190ub (issue #371): armed inserts record the audio routed into them with no input device, each take equal to its
     // insert's export and placed to the sample (src/engine/InsertRecord190ubTest.cpp; --round190ubtest, --selftest "round190ub")
     static juce::String insertRecord190ubSelfTest (const std::function<void (const juce::String&)>& log = {});

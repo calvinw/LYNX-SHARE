@@ -7846,6 +7846,7 @@ countries: cn sg
 "Recording position" = "录制位置"
 "Pre effects" = "效果器之前"
 "Post effects, pre fader" = "效果器之后、推子之前"
+"Post fader" = "推子之后"
 "Dump to audio editor" = "转储到音频编辑器"
 "Audio logger is empty" = "音频记录器为空"
 "The audio logger doesn't contain any audio at the moment" = "音频记录器目前没有任何音频"

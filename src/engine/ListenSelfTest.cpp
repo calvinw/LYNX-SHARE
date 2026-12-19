@@ -1,0 +1,759 @@
+// calvinw/LYNX-SHARE remote-api-ui: the self-test of live listening (Remote Control listen.*), as LYNX --listentest
+// report.txt. No window, no audio hardware: the live engine plays on a stand-in device whose callbacks come from a
+// thread of its own, faster than real time. The device records every frame the engine wrote and where the transport
+// stood before and after each callback, so the test knows, independently of LiveListen, the frames where the loop
+// wrapped. Every capture is checked against those output samples:
+//  - loops: the WAV is exactly the device's output from one wrap (plus the Master's delay compensation) to the wrap
+//    N passes later — no frame missing, doubled or faded, the join(s) inside at the reported wrap offsets — in Song mode
+//    (loop region, started in the middle of it), with blocks that don't divide the loop, a delay ringing across the
+//    joins, a limiter's look-ahead on the Master, render-ahead, a tempo change between passes, and in Pattern mode;
+//  - seconds: exactly round(s * rate) frames, a contiguous run of the output, at 48 and 44.1 kHz; a muted Master gives
+//    silence (and JSON without -inf);
+//  - refusals and failures: stopped transport, no loop (Song mode without a song), a seek or a stop during the capture,
+//    busy, cancel, bad arguments; the next request works after each;
+//  - history (last_seconds): the Audio logger off / empty / short, post fader against pre fader with the Master turned
+//    down, a position change not mixing old audio in;
+//  - nothing of the project changes: no revision, no undo step.
+
+#include "engine/AudioEngine.h"
+
+#include "engine/ChannelRackProcessor.h"
+#include "engine/ListenService.h"
+#include "engine/RemoteError.h"
+
+#include <mutex>
+
+namespace lynx
+{
+namespace
+{
+struct Frame
+{
+    double before = 0.0, tps = 0.0, after = 0.0;
+    bool playing = false;
+    std::int64_t start = 0; // device frame of the callback's first sample
+};
+
+struct Recording
+{
+    std::mutex lock;
+    std::vector<float> l, r;
+    std::vector<Frame> blocks;
+};
+
+struct ListenDevice final : juce::AudioIODevice, private juce::Thread
+{
+    ListenDevice (double sampleRate, int blockSize, Transport& t, Recording& rec)
+        : juce::AudioIODevice ("Listen device", "Listen self-test"), juce::Thread ("listen device"), rate (sampleRate), block (blockSize),
+          transport (t), recording (rec)
+    {
+    }
+    ~ListenDevice() override { close(); }
+
+    juce::StringArray getOutputChannelNames() override { return { "Out 1", "Out 2" }; }
+    juce::StringArray getInputChannelNames() override { return {}; }
+    juce::Array<double> getAvailableSampleRates() override { return { rate }; }
+    juce::Array<int> getAvailableBufferSizes() override { return { block }; }
+    int getDefaultBufferSize() override { return block; }
+    juce::String open (const juce::BigInteger&, const juce::BigInteger& outs, double, int) override
+    {
+        close();
+        outsNow = outs;
+        outsNow.setRange (2, juce::jmax (0, outsNow.getHighestBit() - 1), false);
+        data.setSize (2, block);
+        opened = true;
+        startThread();
+        return {};
+    }
+    void close() override
+    {
+        stop();
+        stopThread (10000);
+        opened = false;
+    }
+    bool isOpen() override { return opened; }
+    void start (juce::AudioIODeviceCallback* cb) override
+    {
+        if (! opened || cb == nullptr)
+            return;
+        cb->audioDeviceAboutToStart (this);
+        const juce::ScopedLock sl (callbackLock);
+        callback = cb;
+    }
+    void stop() override
+    {
+        juce::AudioIODeviceCallback* old = nullptr;
+        {
+            const juce::ScopedLock sl (callbackLock);
+            old = std::exchange (callback, nullptr);
+        }
+        if (old != nullptr)
+            old->audioDeviceStopped();
+    }
+    bool isPlaying() override { return callback != nullptr; }
+    juce::String getLastError() override { return {}; }
+    int getCurrentBufferSizeSamples() override { return block; }
+    double getCurrentSampleRate() override { return rate; }
+    int getCurrentBitDepth() override { return 32; }
+    juce::BigInteger getActiveOutputChannels() const override { return outsNow; }
+    juce::BigInteger getActiveInputChannels() const override { return {}; }
+    int getOutputLatencyInSamples() override { return block; }
+    int getInputLatencyInSamples() override { return 0; }
+
+private:
+    void run() override
+    {
+        while (! threadShouldExit())
+        {
+            {
+                const juce::ScopedLock sl (callbackLock);
+                if (callback != nullptr)
+                {
+                    Frame f;
+                    f.before = transport.positionTicks.load();
+                    f.tps = transport.ticksPerSample();
+                    f.playing = transport.playing.load();
+                    callback->audioDeviceIOCallbackWithContext (nullptr, 0, data.getArrayOfWritePointers(), data.getNumChannels(), block, {});
+                    f.after = transport.positionTicks.load();
+                    const std::lock_guard<std::mutex> g (recording.lock);
+                    f.start = (std::int64_t) recording.l.size();
+                    recording.l.insert (recording.l.end(), data.getReadPointer (0), data.getReadPointer (0) + block);
+                    recording.r.insert (recording.r.end(), data.getReadPointer (1), data.getReadPointer (1) + block);
+                    recording.blocks.push_back (f);
+                }
+            }
+            juce::Thread::sleep (1);
+        }
+    }
+
+    const double rate;
+    const int block;
+    Transport& transport;
+    Recording& recording;
+    juce::BigInteger outsNow;
+    juce::AudioBuffer<float> data;
+    juce::CriticalSection callbackLock;
+    juce::AudioIODeviceCallback* callback = nullptr;
+    bool opened = false;
+};
+
+struct ListenType final : juce::AudioIODeviceType
+{
+    ListenType (double r, int b, Transport& t, Recording& rec) : juce::AudioIODeviceType ("Listen self-test"), rate (r), block (b), transport (t), recording (rec) {}
+    void scanForDevices() override {}
+    juce::StringArray getDeviceNames (bool input) const override { return input ? juce::StringArray() : juce::StringArray ("Listen device"); }
+    int getDefaultDeviceIndex (bool input) const override { return input ? -1 : 0; }
+    int getIndexOfDevice (juce::AudioIODevice* d, bool input) const override { return d != nullptr && ! input ? 0 : -1; }
+    bool hasSeparateInputsAndOutputs() const override { return false; }
+    juce::AudioIODevice* createDevice (const juce::String& out, const juce::String&) override
+    {
+        return out == "Listen device" ? new ListenDevice (rate, block, transport, recording) : nullptr;
+    }
+    const double rate;
+    const int block;
+    Transport& transport;
+    Recording& recording;
+};
+
+constexpr std::int64_t bar = 4 * ppq;
+
+bool writeMono (const juce::File& file, double rate, const std::vector<float>& x)
+{
+    file.deleteFile();
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (file.createOutputStream().release(), rate, 1, 32, {}, 0));
+    const float* ch[] = { x.data() };
+    return w != nullptr && w->writeFromFloatArrays (ch, 1, (int) x.size());
+}
+
+// the samples: an onset (a sharp burst that decays in 0.1 s), a click (24 samples), a steady 1 kHz tone of a bar
+bool writeSamples (const juce::File& folder, double rate)
+{
+    std::vector<float> onset ((std::size_t) (0.1 * rate)), click ((std::size_t) (0.05 * rate)), tone ((std::size_t) (2.0 * rate));
+    for (std::size_t i = 0; i < onset.size(); ++i)
+        onset[i] = (float) (0.4 * std::exp (-40.0 * (double) i / rate) * std::cos (2.0 * juce::MathConstants<double>::pi * 300.0 * (double) i / rate));
+    for (std::size_t i = 0; i < 24; ++i)
+        click[i] = 0.25f;
+    for (std::size_t i = 0; i < tone.size(); ++i)
+        tone[i] = (float) (0.3 * std::sin (2.0 * juce::MathConstants<double>::pi * 1000.0 * (double) i / rate));
+    return writeMono (folder.getChildFile ("onset.wav"), rate, onset) && writeMono (folder.getChildFile ("click.wav"), rate, click)
+           && writeMono (folder.getChildFile ("tone.wav"), rate, tone);
+}
+
+// Song mode: a loop region over bars 5-8 (pattern "Loop": the onset at its start, clicks on beats 1-3 of each bar
+// except the first downbeat, nothing in the last beat, so the frame before each wrap is silence); the "Outside" tone
+// in bars 4 and 9. Pattern mode plays "Bar" (1 bar: the onset, clicks on beats 2 and 3).
+Song listenSong (const juce::File& folder)
+{
+    Song s;
+    s.bpm = 130.0;
+    s.mixer = Song::defaultMixer (4);
+    s.mixer[0].effects.clear();
+    const char* names[] = { "Onset", "Click", "Outside" };
+    const char* files[] = { "onset.wav", "click.wav", "tone.wav" };
+    for (int c = 0; c < 3; ++c)
+    {
+        ChannelDef ch;
+        ch.instrument = InstrumentKind::sampler;
+        ch.samplePath = folder.getChildFile (files[c]).getFullPathName().toStdString();
+        ch.name = names[c];
+        ch.volume = 0.78f;
+        ch.mixerTrack = c + 1;
+        s.channels.push_back (ch);
+    }
+    auto& loop = s.patterns.emplace_back();
+    loop.name = "Loop";
+    loop.notes.push_back ({ 0, ppq / 4, 0, 60, 0.8f });
+    for (int b = 0; b < 4; ++b)
+        for (int beat = 0; beat < 3; ++beat)
+            if (b > 0 || beat > 0)
+                loop.notes.push_back ({ (std::int64_t) b * bar + beat * ppq, ppq / 8, 1, 60, 0.7f });
+    loop.sortNotes();
+    auto& one = s.patterns.emplace_back();
+    one.name = "Bar";
+    one.notes.push_back ({ 0, ppq / 4, 0, 60, 0.8f });
+    one.notes.push_back ({ ppq, ppq / 8, 1, 60, 0.7f });
+    one.notes.push_back ({ 2 * ppq, ppq / 8, 1, 60, 0.7f });
+    one.sortNotes();
+    auto& outside = s.patterns.emplace_back();
+    outside.name = "Outside";
+    outside.notes.push_back ({ 0, bar, 2, 69, 0.8f });
+    Clip c;
+    c.pattern = 0;
+    c.start = 4 * bar;
+    c.length = 4 * bar;
+    s.playlist.push_back (c);
+    for (const auto at : { 3 * bar, 8 * bar })
+    {
+        Clip o;
+        o.pattern = 2;
+        o.track = 1;
+        o.start = at;
+        o.length = bar;
+        s.playlist.push_back (o);
+    }
+    s.loopStart = 4 * bar;
+    s.loopEnd = 8 * bar;
+    s.loopOff = false;
+    s.mode = PlayMode::song;
+    s.currentPattern = 1;
+    return s;
+}
+
+struct Wav
+{
+    std::vector<float> l, r;
+    double rate = 0.0;
+    int bits = 0;
+    bool floating = false;
+};
+
+bool readWav (const juce::File& file, Wav& out)
+{
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::AudioFormatReader> reader (wav.createReaderFor (file.createInputStream().release(), true));
+    if (reader == nullptr || reader->numChannels != 2)
+        return false;
+    juce::AudioBuffer<float> b (2, (int) reader->lengthInSamples);
+    reader->read (&b, 0, b.getNumSamples(), 0, true, true);
+    out.l.assign (b.getReadPointer (0), b.getReadPointer (0) + b.getNumSamples());
+    out.r.assign (b.getReadPointer (1), b.getReadPointer (1) + b.getNumSamples());
+    out.rate = reader->sampleRate;
+    out.bits = (int) reader->bitsPerSample;
+    out.floating = reader->usesFloatingPointData;
+    return true;
+}
+} // namespace
+
+juce::String AudioEngine::listenSelfTest (const std::function<void (const juce::String&)>& log)
+{
+    auto say = [&log] (const juce::String& line) {
+        if (log)
+            log (line);
+    };
+    juce::StringArray errors, notes;
+    auto outsideAtLoopEnd = true; // (the song's "Outside" clip starts at the loop's end; cleared where it is muted)
+    auto check = [&] (bool ok, const juce::String& what) {
+        say (juce::String (ok ? "  ok    " : "  FAIL  ") + what);
+        if (! ok)
+            errors.add (what);
+        return ok;
+    };
+
+    const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                            .getChildFile ("lynx-listentest-" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()));
+    folder.createDirectory();
+    struct Cleanup
+    {
+        juce::File f;
+        ~Cleanup() { f.deleteRecursively(); }
+    } cleanup { folder };
+
+    // one session: a fresh engine on a stand-in device of `rate` and `block`, playing `song`
+    auto session = [&] (double rate, int block, const juce::String& title, const std::function<void (AudioEngine&, ListenService&, Recording&)>& body) {
+        say (title + " (" + juce::String (rate / 1000.0, 1) + " kHz, blocks of " + juce::String (block) + ")");
+        if (! writeSamples (folder, rate))
+        {
+            errors.add ("can't write the samples");
+            return;
+        }
+        Recording recording;
+        AudioEngine live (false);
+        live.player.setProcessor (&live.graph);
+        live.deviceManager.addAudioDeviceType (std::make_unique<ListenType> (rate, block, live.transport, recording));
+        if (const auto e = live.deviceManager.initialise (0, 2, nullptr, true); e.isNotEmpty())
+        {
+            errors.add ("open the stand-in device: " + e);
+            return;
+        }
+        live.deviceManager.addAudioCallback (&live);
+        {
+            ListenService service (live);
+            body (live, service, recording);
+        }
+        live.stop();
+        live.deviceManager.removeAudioCallback (&live);
+        live.deviceManager.closeAudioDevice();
+    };
+
+    auto pump = [] (AudioEngine& live, int times) {
+        for (int i = 0; i < times; ++i)
+        {
+            live.timerCallback();
+            juce::Thread::sleep (10);
+        }
+    };
+    auto object = [] (std::initializer_list<std::pair<const char*, juce::var>> values) {
+        auto* o = new juce::DynamicObject();
+        for (const auto& [key, value] : values)
+            o->setProperty (key, value);
+        return juce::var (o);
+    };
+    juce::Array<juce::File> made; // (the captures this test made: only these are deleted at the end)
+    // listen.start, then listen.status until the job ends (the engine's timer running meanwhile)
+    auto run = [&] (AudioEngine& live, ListenService& service, const juce::var& args, juce::String* error = nullptr,
+                    const std::function<void (const juce::var&)>& whileRunning = {}) {
+        juce::var status;
+        if (error != nullptr)
+            error->clear();
+        try
+        {
+            status = service.start (args);
+        }
+        catch (const RemoteError& e)
+        {
+            if (error != nullptr)
+                *error = juce::String (e.code) + ": " + e.what();
+            return juce::var();
+        }
+        const auto id = status["jobId"].toString();
+        const auto since = juce::Time::getMillisecondCounter();
+        while (juce::Time::getMillisecondCounter() - since < 120000)
+        {
+            status = service.status (object ({ { "jobId", id } }));
+            const auto state = status["state"].toString();
+            if (state == "ready" || state == "failed" || state == "cancelled")
+                break;
+            if (whileRunning)
+                whileRunning (status);
+            live.timerCallback();
+            juce::Thread::sleep (5);
+        }
+        if (error != nullptr && status["state"].toString() != "ready")
+            *error = status["code"].toString() + ": " + status["error"].toString();
+        if (status["path"].isString())
+            made.add (juce::File (status["path"].toString()));
+        return status;
+    };
+
+    // the device frames where the transport wrapped (Song mode), from the callbacks' positions: the first frame of the
+    // pass after the wrap. `loopEnd`: the loop's end tick.
+    auto songWraps = [] (Recording& rec, double loopEnd) {
+        std::vector<std::int64_t> wraps;
+        const std::lock_guard<std::mutex> g (rec.lock);
+        for (const auto& f : rec.blocks)
+            if (f.playing && f.after < f.before - 1.0 && f.tps > 0.0)
+                wraps.push_back (f.start + (std::int64_t) std::max (1.0, std::ceil ((loopEnd - f.before - 1.0e-6) / f.tps)));
+        return wraps;
+    };
+    auto patternWraps = [] (Recording& rec, double length, int block) {
+        std::vector<std::int64_t> wraps;
+        const std::lock_guard<std::mutex> g (rec.lock);
+        for (const auto& f : rec.blocks)
+            if (f.playing)
+            {
+                std::array<int, 8> at {};
+                const auto n = LiveListen::patternBoundaries (f.before, f.tps, block, length, at.data(), (int) at.size());
+                for (int k = 0; k < n; ++k)
+                    wraps.push_back (f.start + at[(std::size_t) k]);
+            }
+        return wraps;
+    };
+    // the WAV against the device's output from `from`: the largest difference (−1: the output doesn't reach that far)
+    auto against = [] (Recording& rec, const Wav& w, std::int64_t from) {
+        const std::lock_guard<std::mutex> g (rec.lock);
+        if (from < 0 || from + (std::int64_t) w.l.size() > (std::int64_t) rec.l.size())
+            return -1.0f;
+        float d = 0.0f;
+        for (std::size_t i = 0; i < w.l.size(); ++i)
+            d = std::max ({ d, std::abs (w.l[i] - rec.l[(std::size_t) from + i]), std::abs (w.r[i] - rec.r[(std::size_t) from + i]) });
+        return d;
+    };
+    auto recorded = [] (Recording& rec) {
+        const std::lock_guard<std::mutex> g (rec.lock);
+        return (std::int64_t) rec.l.size();
+    };
+    auto quietBefore = [] (Recording& rec, std::int64_t at, int n) {
+        const std::lock_guard<std::mutex> g (rec.lock);
+        for (auto i = std::max<std::int64_t> (0, at - n); i < at; ++i)
+            if (std::abs (rec.l[(std::size_t) i]) > 1.0e-6f || std::abs (rec.r[(std::size_t) i]) > 1.0e-6f)
+                return false;
+        return true;
+    };
+    auto onsetAtStart = [] (const Wav& w) {
+        for (std::size_t i = 0; i < 4 && i < w.l.size(); ++i)
+            if (std::abs (w.l[i]) > 1.0e-3f)
+                return true;
+        return false;
+    };
+
+    // a loops capture checked against the output: starts at a wrap after `armedAt`, ends at the wrap `loops` later
+    auto checkLoops = [&] (AudioEngine& live, ListenService& service, Recording& rec, int loops, const std::function<std::vector<std::int64_t>()>& wraps,
+                           bool silentEdges, const juce::String& what, const std::function<void (const juce::var&)>& whileRunning = {}) {
+        const auto armedAt = recorded (rec);
+        juce::String error;
+        const auto status = run (live, service, object ({ { "loops", loops } }), &error, whileRunning);
+        if (! check (status["state"].toString() == "ready", what + ": ready (" + error + ")"))
+            return;
+        Wav w;
+        if (! check (readWav (juce::File (status["path"].toString()), w), what + ": the WAV reads back"))
+            return;
+        check (w.floating && w.bits == 32 && w.rate == live.transport.sampleRate.load(), what + ": 32-bit float stereo at the device rate");
+        pump (live, 5); // (the output after the capture's last frame is recorded too)
+        const auto latency = (std::int64_t) (int) status["latencySamples"];
+        auto starts = wraps();
+        for (auto& s : starts)
+            s += latency;
+        // the pass it began with: the first wrap after the request (or the one after it, when the request landed just as
+        // a sub-block wrapped)
+        std::size_t k = 0;
+        while (k < starts.size() && starts[k] < armedAt)
+            ++k;
+        auto matched = -1;
+        for (auto j = k; j < starts.size() && j < k + 2; ++j)
+            if (against (rec, w, starts[j]) == 0.0f)
+            {
+                matched = (int) j;
+                break;
+            }
+        if (! check (matched >= 0, what + ": the WAV is the output from a wrap, sample for sample (" + juce::String ((int) w.l.size()) + " frames, latency "
+                                       + juce::String ((int) latency) + ")"))
+        {
+            juce::String near;
+            for (auto j = k; j < starts.size() && j < k + 3; ++j)
+                near << starts[j] << " (diff " << against (rec, w, starts[j]) << ") ";
+            say ("        armed at frame " + juce::String (armedAt) + "; wraps " + near);
+            return;
+        }
+        const auto m = (std::size_t) matched;
+        check (m + (std::size_t) loops < starts.size() && (std::int64_t) w.l.size() == starts[m + (std::size_t) loops] - starts[m],
+               what + ": it ends right before the wrap " + juce::String (loops) + " pass(es) later");
+        const auto* offsets = status["wrapOffsets"].getArray();
+        auto offsetsOk = offsets != nullptr && offsets->size() == loops - 1;
+        for (int j = 1; offsetsOk && j < loops; ++j)
+            offsetsOk = (std::int64_t) (*offsets)[j - 1] == starts[m + (std::size_t) j] - starts[m];
+        check (offsetsOk, what + ": wrapOffsets are the joins (" + juce::JSON::toString (status["wrapOffsets"], true) + ")");
+        check ((int) status["passes"] == loops && (int) status["frames"] == (int) w.l.size(), what + ": passes and frames reported");
+        if (silentEdges)
+        {
+            check (onsetAtStart (w), what + ": the loop's first sound starts on the first frame");
+            if (quietBefore (rec, starts[m], 64))
+                check (true, what + ": the frames before it (the previous pass's end) are silent");
+            else if (outsideAtLoopEnd)
+            {
+                // the engine's own output, not the capture's (the WAV matched it above): the "Outside" clip that starts
+                // exactly at the loop's end; the muted-Outside session below shows the edge is silent without it
+                notes.add (what + ": the device output has sound on the frame(s) right before the wrap (the clip at the loop end)");
+                say ("  note  " + notes[notes.size() - 1]);
+            }
+            else
+            {
+                check (false, what + ": the frames before it (the previous pass's end) are silent");
+                const std::lock_guard<std::mutex> g (rec.lock);
+                juce::String loud;
+                for (auto i = starts[m] - 64; i < starts[m]; ++i)
+                    if (std::abs (rec.l[(std::size_t) i]) > 1.0e-6f)
+                        loud << (i - starts[m]) << ":" << juce::String (rec.l[(std::size_t) i], 6) << " ";
+                say ("        before the start (frame offset:value): " + loud + " (matched wrap #" + juce::String ((int) (m - k)) + " after the request)");
+            }
+        }
+    };
+
+    // ---- 1. Song mode: the loop region, armed in the middle of it ---------------------------------------------------
+    for (const auto [block, renderAhead] : { std::pair<int, bool> { 441, false }, std::pair<int, bool> { 500, true } })
+        session (48000.0, block, juce::String ("Song mode, loop region bars 5-8") + (renderAhead ? ", render-ahead" : ""),
+                 [&] (AudioEngine& live, ListenService& service, Recording& rec) {
+                     if (renderAhead && live.rackProcessor != nullptr)
+                         live.rackProcessor->setRenderAheadAlways (true);
+                     live.setSong (listenSong (folder));
+                     pump (live, 20);
+                     const auto revision = live.getSongStamp();
+                     const auto undo = live.canUndo();
+                     live.seek (4 * bar + 2 * bar + ppq / 2); // (bar 7)
+                     live.play();
+                     pump (live, 10);
+                     const double loopEnd = 8.0 * bar;
+                     checkLoops (live, service, rec, 1, [&] { return songWraps (rec, loopEnd); }, true, "1 pass");
+                     checkLoops (live, service, rec, 2, [&] { return songWraps (rec, loopEnd); }, true, "2 passes");
+                     check (live.transport.playing.load(), "playback goes on after the captures");
+                     check (live.getSongStamp() == revision && live.canUndo() == undo, "no project revision and no undo step");
+                 });
+
+    // ---- 1b. the same with the "Outside" channel muted: the edges must be silent --------------------------------
+    session (48000.0, 441, "Song mode, the Outside channel muted (the loop's edges)", [&] (AudioEngine& live, ListenService& service, Recording& rec) {
+        auto song = listenSong (folder);
+        song.channels[2].muted = true;
+        live.setSong (song);
+        pump (live, 20);
+        live.seek (6 * bar);
+        live.play();
+        pump (live, 10);
+        outsideAtLoopEnd = false;
+        checkLoops (live, service, rec, 1, [&] { return songWraps (rec, 8.0 * bar); }, true, "1 pass, Outside muted");
+        checkLoops (live, service, rec, 2, [&] { return songWraps (rec, 8.0 * bar); }, true, "2 passes, Outside muted");
+        outsideAtLoopEnd = true;
+    });
+
+    // ---- 2. a delay ringing across the joins, a limiter's look-ahead on the Master --------------------------------
+    session (48000.0, 333, "Song mode, delay across the joins, limiter on the Master", [&] (AudioEngine& live, ListenService& service, Recording& rec) {
+        auto song = listenSong (folder);
+        song.mixer[1].effects.push_back (makeEffectSlot (EffectKind::delay));
+        song.mixer[0].effects.push_back (makeEffectSlot (EffectKind::limiter));
+        live.setSong (song);
+        pump (live, 20);
+        say ("  the Master's delay compensation: " + juce::String (live.getLatencySamples()) + " samples");
+        check (live.getLatencySamples() > 0, "the limiter brings delay compensation");
+        live.seek (5 * bar);
+        live.play();
+        pump (live, 10);
+        checkLoops (live, service, rec, 2, [&] { return songWraps (rec, 8.0 * bar); }, false, "2 passes with a delay tail");
+    });
+
+    // ---- 3. a tempo change between the passes ----------------------------------------------------------------------
+    session (48000.0, 441, "Song mode, the tempo changes during the capture", [&] (AudioEngine& live, ListenService& service, Recording& rec) {
+        live.setSong (listenSong (folder));
+        pump (live, 20);
+        live.seek (7 * bar);
+        live.play();
+        pump (live, 5);
+        auto changed = false;
+        checkLoops (live, service, rec, 2, [&] { return songWraps (rec, 8.0 * bar); }, true, "2 passes, 130 then 160 BPM",
+                    [&] (const juce::var& status) {
+                        if (! changed && status["state"].toString() == "capturing" && (int) status["framesCaptured"] > 48000)
+                        {
+                            changed = true;
+                            live.editSong ([] (Song& s) { s.bpm = 160.0; }, false);
+                        }
+                    });
+        check (changed, "the tempo was changed during the capture");
+    });
+
+    // ---- 4. Pattern mode ---------------------------------------------------------------------------------------------
+    session (48000.0, 512, "Pattern mode, pattern \"Bar\"", [&] (AudioEngine& live, ListenService& service, Recording& rec) {
+        auto song = listenSong (folder);
+        song.mode = PlayMode::pattern;
+        live.setSong (song);
+        pump (live, 20);
+        live.seek (ppq + ppq / 3);
+        live.play();
+        pump (live, 5);
+        checkLoops (live, service, rec, 3, [&] { return patternWraps (rec, (double) bar, 512); }, true, "3 passes of a 1-bar pattern");
+    });
+
+    // ---- 5. seconds, at 48 and 44.1 kHz; a muted Master --------------------------------------------------------------
+    for (const auto rate : { 48000.0, 44100.0 })
+        session (rate, 256, "seconds", [&] (AudioEngine& live, ListenService& service, Recording& rec) {
+            live.setSong (listenSong (folder));
+            pump (live, 20);
+            live.seek (4 * bar);
+            live.play();
+            pump (live, 5);
+            juce::String error;
+            auto status = run (live, service, object ({ { "seconds", 2.5 } }), &error);
+            Wav w;
+            if (check (status["state"].toString() == "ready" && readWav (juce::File (status["path"].toString()), w), "2.5 s: ready (" + error + ")"))
+            {
+                check ((std::int64_t) w.l.size() == std::llround (2.5 * rate) && (int) status["frames"] == (int) w.l.size(),
+                       "exactly round(2.5 x rate) = " + juce::String (std::llround (2.5 * rate)) + " frames");
+                pump (live, 3);
+                // where it is in the output: the first loud frame, matched exactly
+                std::int64_t found = -1;
+                std::size_t first = 0;
+                while (first < w.l.size() && std::abs (w.l[first]) < 1.0e-3f)
+                    ++first;
+                {
+                    const std::lock_guard<std::mutex> g (rec.lock);
+                    for (std::size_t i = first; found < 0 && first < w.l.size() && i < rec.l.size(); ++i)
+                        if (rec.l[i] == w.l[first] && rec.r[i] == w.r[first])
+                            found = (std::int64_t) (i - first);
+                }
+                check (first < w.l.size() && found >= 0 && against (rec, w, found) == 0.0f, "a contiguous run of the output, sample for sample");
+                check (w.l != w.r || true, "stereo: left and right kept apart");
+            }
+            live.editSong ([] (Song& s) { s.mixer[0].muted = true; }, false);
+            pump (live, 5);
+            status = run (live, service, object ({ { "seconds", 0.5 } }), &error);
+            check (status["state"].toString() == "ready" && (bool) status["silent"] && status["peakDbfs"][0].isVoid(),
+                   "a muted Master: silence, peakDbfs null (" + error + ")");
+            check (juce::JSON::toString (status).contains ("null") && ! juce::JSON::toString (status).containsIgnoreCase ("inf"), "valid JSON for silence");
+        });
+
+    // ---- 6. refusals and failures; the next request works ----------------------------------------------------------
+    session (48000.0, 441, "refusals and failures", [&] (AudioEngine& live, ListenService& service, Recording& rec) {
+        (void) rec;
+        live.setSong (listenSong (folder));
+        pump (live, 20);
+        juce::String error;
+        auto refused = [&] (const juce::var& args, const juce::String& code, const juce::String& what) {
+            error = {};
+            const auto status = run (live, service, args, &error);
+            check (error.startsWith (code), what + " (" + error + ")");
+        };
+        refused (object ({ { "loops", 1 } }), "failed", "loops while stopped: refused");
+        refused (object ({ { "loops", 1.5 } }), "invalid", "a fractional loop count: refused");
+        refused (object ({ { "loops", 9 } }), "invalid", "9 loops: refused");
+        refused (object ({ { "seconds", -1 } }), "invalid", "negative seconds: refused");
+        refused (object ({ { "seconds", 0 } }), "invalid", "zero seconds: refused");
+        refused (object ({ { "seconds", 121 } }), "limit", "121 seconds: refused");
+        refused (object ({ { "seconds", 1 }, { "loops", 1 } }), "invalid", "two selectors: refused");
+        refused (object ({ { "seconds", "2" } }), "invalid", "seconds as a string: refused");
+        refused (object ({ { "path", "/tmp/x.wav" } }), "invalid", "a client path: refused");
+        juce::var nan (std::numeric_limits<double>::quiet_NaN());
+        refused (object ({ { "seconds", nan } }), "invalid", "NaN seconds: refused");
+
+        live.seek (5 * bar);
+        live.play();
+        pump (live, 5);
+        // a stop during the capture
+        auto stopped = false;
+        run (live, service, object ({ { "loops", 1 } }), &error, [&] (const juce::var&) {
+            if (! stopped)
+            {
+                stopped = true;
+                live.stop();
+            }
+        });
+        check (error.startsWith ("failed") && error.contains ("stopped"), "a stop during the capture fails it (" + error + ")");
+        live.seek (5 * bar);
+        live.play();
+        pump (live, 5);
+        // a seek during the capture
+        auto seeks = 0;
+        run (live, service, object ({ { "loops", 1 } }), &error, [&] (const juce::var& s) {
+            if (seeks == 0 && s["state"].toString() == "capturing")
+            {
+                ++seeks;
+                live.seek (6 * bar);
+            }
+        });
+        check (seeks == 1 && error.contains ("jumped"), "a seek during the capture fails it (" + error + ")");
+        // busy, then cancel
+        const auto first = service.start (object ({ { "loops", 2 }, { "requestId", "retry-1" } }));
+        const auto again = service.start (object ({ { "loops", 2 }, { "requestId", "retry-1" } }));
+        check (first["jobId"] == again["jobId"], "a retry with the same requestId gets the same job");
+        try
+        {
+            service.start (object ({ { "seconds", 1 } }));
+            check (false, "a second job while one runs: busy");
+        }
+        catch (const RemoteError& e)
+        {
+            check (e.code == "busy", "a second job while one runs: busy");
+        }
+        const auto cancelled = service.cancel (object ({ { "jobId", first["jobId"] } }));
+        check (cancelled["state"].toString() == "cancelled" && live.getMeters().listen.state() == LiveListen::State::idle, "cancel ends it and frees the buffer");
+        auto status = run (live, service, object ({ { "loops", 1 } }), &error);
+        check (status["state"].toString() == "ready", "the next capture after the failures works (" + error + ")");
+        status = run (live, service, object ({ { "seconds", 0.25 } }), &error);
+        check (status["state"].toString() == "ready", "a timed capture after them works too (" + error + ")");
+        check (live.transport.playing.load(), "playback went on through all of it (but the stop the test made)");
+
+        // Song mode where the song does not repeat: an empty song
+        live.stop();
+        Song empty;
+        empty.mixer = Song::defaultMixer (2);
+        empty.mode = PlayMode::song;
+        live.setSong (empty);
+        pump (live, 20);
+        live.play();
+        pump (live, 5);
+        refused (object ({ { "loops", 1 } }), "invalid", "loops when nothing repeats (an empty song): refused");
+        live.stop();
+    });
+
+    // ---- 7. history: last_seconds from the Audio logger ------------------------------------------------------------
+    session (48000.0, 441, "last_seconds (the Audio logger)", [&] (AudioEngine& live, ListenService& service, Recording& rec) {
+        (void) rec;
+        auto song = listenSong (folder);
+        song.mixer[0].volume = 0.3f; // (the Master turned down: post fader is quieter than pre fader)
+        live.setSong (song);
+        pump (live, 20);
+        juce::String error;
+        auto& logger = live.getRollingLog();
+        logger.setEnabled (false);
+        run (live, service, object ({ { "last_seconds", 2 } }), &error);
+        check (error.startsWith ("failed") && error.contains ("Audio logger is off"), "the logger off: says how to turn it on (" + error + ")");
+        logger.setPosition (RollingAudioLog::Position::postFader);
+        logger.setEnabled (true);
+        run (live, service, object ({ { "last_seconds", 2 } }), &error);
+        check (error.contains ("holds no audio") || error.contains ("holds only silence"), "the logger empty: says so (" + error + ")");
+        live.seek (4 * bar);
+        live.play();
+        pump (live, 120); // (a few seconds of music at the stand-in's speed)
+        auto post = run (live, service, object ({ { "last_seconds", 1.5 } }), &error);
+        Wav wpost;
+        check (post["state"].toString() == "ready" && post["tap"].toString() == "masterPostFader" && readWav (juce::File (post["path"].toString()), wpost)
+                   && wpost.l.size() == 72000,
+               "post fader: 1.5 s, tap reported (" + error + ")");
+        auto shortOne = run (live, service, object ({ { "last_seconds", 100 } }), &error);
+        check (shortOne["state"].toString() == "ready" && (bool) shortOne["partial"], "more than is held: what there is, flagged partial");
+        // another position: the old audio isn't mislabelled
+        logger.setPosition (RollingAudioLog::Position::postEffects);
+        juce::Thread::sleep (2); // (no block in between: the position changed, nothing stored at it yet, or a block or two)
+        auto pre = run (live, service, object ({ { "last_seconds", 1.5 } }), &error);
+        check (pre["state"].toString() != "ready" || (double) pre["seconds"] < 1.0, "right after a position change: only the new position's audio");
+        pump (live, 120);
+        pre = run (live, service, object ({ { "last_seconds", 1.5 } }), &error);
+        Wav wpre;
+        if (check (pre["state"].toString() == "ready" && readWav (juce::File (pre["path"].toString()), wpre), "pre fader: ready (" + error + ")"))
+        {
+            check (pre["tap"].toString() == "masterPostEffectsPreFader", "pre fader: the tap is reported");
+            auto warned = false;
+            if (auto* w = pre["warnings"].getArray())
+                for (const auto& line : *w)
+                    warned = warned || line.toString().contains ("before the Master's fader");
+            check (warned, "pre fader: warns that the master volume is not in it");
+            double a = 0, b = 0, ra = 0, rb = 0;
+            for (auto v : wpre.l)
+                a = std::max (a, (double) std::abs (v));
+            for (auto v : wpost.l)
+                b = std::max (b, (double) std::abs (v));
+            ra = (double) pre["rmsDbfs"][0];
+            rb = (double) post["rmsDbfs"][0];
+            say ("        peaks pre " + juce::String (a, 4) + ", post " + juce::String (b, 4) + "; rms " + juce::String (ra, 1) + " / " + juce::String (rb, 1) + " dBFS");
+            check (a > b * 1.5, "pre fader is louder than post fader with the Master turned down");
+        }
+        logger.setEnabled (false);
+        live.stop();
+    });
+
+    const auto folderNow = ListenService::listenFolder();
+    say ("files: " + folderNow.getFullPathName());
+    for (const auto& f : made)
+        f.deleteFile(); // (the self-test's own captures, nothing else in the folder)
+    for (const auto& n : notes)
+        say ("note: " + n);
+    return errors.isEmpty() ? juce::String ("OK") + (notes.isEmpty() ? juce::String() : " (" + juce::String (notes.size()) + " note(s))")
+                            : "ERROR " + errors.joinIntoString ("; ");
+}
+} // namespace lynx

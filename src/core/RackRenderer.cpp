@@ -7373,6 +7373,8 @@ void RackRenderer::chunkMaster (const RackState& state, int numSamples, float* l
         meterPower (meters, 0, left, right, numSamples);
         meters->capture.push (0, left, right, numSamples);
         meters->logTap.push (0, left, right, numSamples);
+        meters->rollingLog.push (RollingAudioLog::Position::postFader, left, right, numSamples); // (remote-api-ui, opt-in)
+        meters->listen.pushMaster (left, right, numSamples); // (remote-api-ui: Remote Control listen.*)
         meters->loudness.push (left, right, numSamples, sampleRate); // (round 190am: one atomic load while it is off)
         if (chunkPlaying)
             meters->bounceTap.push (0, left, right, numSamples);

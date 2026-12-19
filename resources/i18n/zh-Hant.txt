@@ -7846,6 +7846,7 @@ countries: tw hk mo
 "Recording position" = "錄製位置"
 "Pre effects" = "效果器之前"
 "Post effects, pre fader" = "效果器之後、推桿之前"
+"Post fader" = "推桿之後"
 "Dump to audio editor" = "傾印到音訊編輯器"
 "Audio logger is empty" = "音訊記錄器是空的"
 "The audio logger doesn't contain any audio at the moment" = "音訊記錄器目前沒有任何音訊"

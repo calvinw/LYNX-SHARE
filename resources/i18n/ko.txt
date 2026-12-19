@@ -7846,6 +7846,7 @@ countries: kr
 "Recording position" = "녹음 위치"
 "Pre effects" = "이펙트 앞"
 "Post effects, pre fader" = "이펙트 뒤, 페이더 앞"
+"Post fader" = "페이더 뒤"
 "Dump to audio editor" = "오디오 편집기로 내보내기"
 "Audio logger is empty" = "오디오 로거가 비어 있습니다"
 "The audio logger doesn't contain any audio at the moment" = "오디오 로거에 현재 오디오가 없습니다"

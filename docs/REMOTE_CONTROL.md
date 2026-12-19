@@ -441,6 +441,93 @@ the built-in edits), read-only, or slow. Only the `transport.play` options and
 the while-playing paths of `pattern.replace_notes`, `channel.set` and
 `mixer.set` are changes inside the core dispatcher.
 
+## Live listening (calvinw/LYNX-SHARE remote-api-ui)
+
+Status `capabilities.listen`. Three operations capture what the Master plays,
+**after its fader** (its effects, EQ, volume, pan and mute, every unsaved
+instrument and mixer change: the signal the Audio logger's file tap and the
+real-time bounce take) to a WAV file, while playback goes on. They are view /
+file operations: no project guard, no revision, no undo step, nothing in the
+project changes, and playback is never started, stopped, moved, soloed or reset.
+
+- `listen.start {loops? | seconds? | last_seconds?, requestId?}` starts a job
+  and answers at once with `jobId` and `state`. At most one selector:
+  - `loops` (a whole number, 1..8; the default is one): the next complete
+    passes of the loop that plays. The pass under way when the request arrives
+    is skipped; the file starts on the first frame of the next pass and ends
+    right before the first frame of the pass after the last one, so
+    `loops: 2` holds two passes with their join intact (effects ring on across
+    it). The loop is what the transport really does: the Playlist's loop region
+    (`loopKind: "loopRegion"`), the whole song when no region loops and the song
+    repeats (`"wholeSong"`, from its start or its Loop marker; a loop range
+    whose switch is off gives a warning), or the current pattern in Pattern mode
+    (`"pattern"`). Playback must be running (`failed` otherwise). The passes are
+    found from the engine's own wraps, to the sample, including tempo changes
+    and the Master's delay compensation (the audio of a pass starts
+    `latencySamples` after the transport's wrap, as the real-time bounce trims).
+  - `seconds` (0 < s <= 120): exactly `round(seconds × rate)` frames of the
+    Master from the next audio block, across loop wraps. It also works while
+    stopped (live notes, tails or silence; a warning says so).
+  - `last_seconds` (0 < s <= 120): the newest audio the Audio logger (Tools ›
+    Audio logger) holds at its current recording position, also while stopped.
+    It does not turn the logger on or change its settings: when it is off the
+    job fails with how to turn it on. Settings › Recording position has a new
+    **Post fader** choice (off by default; the old choices and saved settings
+    are kept); with "Pre effects" or "Post effects, pre fader" the result warns
+    that the master volume is not in it. Only audio logged since the position
+    last changed is returned (`tap` names the position). The logger stops
+    storing after 8 s of silence, so this is retained audio time, not elapsed
+    time; fewer frames than asked give `partial: true` and a warning.
+  - `requestId` (a string of at most 64 characters): a retried start with the
+    same id returns the same job instead of starting another.
+- `listen.status {jobId}` (read-only): `state` is `waiting` (for the next pass,
+  or the first block), `capturing`, `writing`, `ready`, `cancelled` or
+  `failed` (with `code` and `error`). Progress: `passesDone`,
+  `framesCaptured`, `elapsedSeconds`. When `ready`, the result also has `path`
+  (absolute), `format` (`"wav float32"`), `sampleRate`, `channels` (2, left
+  then right), `frames`, `seconds`, `peakDbfs` / `rmsDbfs` per side (`null`
+  for silence), `silent`, `tap` (`masterPostFader` for live captures),
+  `latencySamples`, `warnings`, and for loops `loopKind`, `loopStartTicks`,
+  `loopEndTicks`, `passes`, `wrapOffsets` (the frames where passes 2.. begin)
+  and `framesWaited`; for seconds `loopWraps`, `transportStoppedAtStart`,
+  `transportStoppedDuring`, `positionJumped`; for history `availableFrames`,
+  `partial`, `lostFrames`.
+- `listen.cancel {jobId}` stops a waiting or capturing job (nothing is kept).
+
+One job runs at a time; a second `listen.start` is `busy`. A loops capture
+fails, keeping nothing and leaving playback alone, when the transport stops, a
+seek / marker jump / skip moves the playhead, the loop range, mode, current
+pattern or its length changes, the Master's delay compensation changes, the
+audio device restarts, an export holds the engine, another project is opened,
+no pass starts within 120 s, or the passes are longer than 120 s (checked up
+front at the current tempo too: `limit`). Playback that does not repeat (a
+linear recording, a punch, Pattern mode with Loop record off, an empty song) is
+`invalid`: use `seconds`. Mixer and instrument changes during a capture are
+simply heard. Every job ends by itself: a capture completes or fails, and a
+deadline (the wait plus the capture plus 15 s) cancels one whose audio stopped
+arriving, so a client that disappears leaves nothing running.
+
+What is not in the file: anything after the Master's fader tap — FL's Current
+track effect on the Master, the main volume knob, the Finish dock's
+loudness-matched "Hear without", the tempo tapper's mute, hardware output
+routing, the output clipper and the latency ping — and no microphone or system
+audio.
+
+Files: 32-bit float stereo WAV at the device rate, named
+`listen-<date>-<time>-<jobId>.wav` in LYNX's own folder `LYNX listen` under
+JUCE's temporary folder for the app (`~/Library/Caches/LYNX/LYNX listen` on
+macOS; the full path is in `path`), made private to the user (0700). A file is written under a hidden
+temporary name and renamed when complete, so a listed file is always whole. No
+client path is accepted. Files are kept for 30 minutes, then deleted when the
+next job starts or LYNX starts (only `listen-*.wav` files in that folder; the
+Audio logger's own files are never touched). Memory: a loops capture sets aside
+124 s of stereo float at the device rate (about 45 MiB at 48 kHz), a seconds
+capture what it needs, freed when the file is written.
+
+Self-test: `LYNX --listentest report.txt` plays the live engine on a stand-in
+audio device and checks every capture against the device's output, sample for
+sample (engine/ListenSelfTest.cpp).
+
 ## Independent example client
 
 [`examples/remote_control.py`](../examples/remote_control.py) uses only Python's

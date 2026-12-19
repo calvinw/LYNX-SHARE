@@ -7846,6 +7846,7 @@ countries: tr
 "Recording position" = "Kayıt konumu"
 "Pre effects" = "Efektlerden önce"
 "Post effects, pre fader" = "Efektlerden sonra, faderdan önce"
+"Post fader" = "Faderdan sonra"
 "Dump to audio editor" = "Ses düzenleyicisine aktar"
 "Audio logger is empty" = "Ses kaydedici boş"
 "The audio logger doesn't contain any audio at the moment" = "Ses kaydedicide şu anda ses yok"

@@ -7846,6 +7846,7 @@ countries: nl be
 "Recording position" = "Opnamepositie"
 "Pre effects" = "Vóór de effecten"
 "Post effects, pre fader" = "Na de effecten, vóór de fader"
+"Post fader" = "Na de fader"
 "Dump to audio editor" = "Naar de audio-editor sturen"
 "Audio logger is empty" = "De audiologger is leeg"
 "The audio logger doesn't contain any audio at the moment" = "De audiologger bevat op dit moment geen audio"

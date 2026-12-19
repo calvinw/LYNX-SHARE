@@ -13,6 +13,9 @@
 //   pattern.delete       the Pattern menu's Delete: a pattern with its clips in every arrangement (guarded)
 //   playlist.tracks      Playlist tracks' on/off switch and name, also while playing (guarded)
 //   playlist.add_audio   files dropped on the Playlist as a Browser drag: samples become audio clips (guarded)
+//   listen.start / listen.status / listen.cancel   capture what the Master plays (after its fader) to a WAV while
+//                        playback goes on: the next whole loop passes, the next seconds, or the Audio logger's newest
+//                        seconds (engine/ListenService.h, core/LiveListen.h). Capability "listen".
 // The core keeps in-place changes ("fork remote-api-ui"): transport.play's mode / pattern / fromTicks, channel.set /
 // mixer.set and pattern.replace_notes while playing (engine/RemoteControl.cpp), and every other edit while playing
 // (editsWhilePlaying: AudioEngine::editSongRemoteTransaction / snapshotForRemoteControl, RemoteProjectControl,
@@ -29,5 +32,7 @@ namespace remoteextras
 {
 // Call once at startup, on the message thread. `window` gives the main window's content, or nullptr while there is none.
 void install (AudioEngine& engine, std::function<MainComponent*()> window);
+// At quit, before the engine goes (message thread): ends a listen job and its worker.
+void uninstall();
 } // namespace remoteextras
 } // namespace lynx

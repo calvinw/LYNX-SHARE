@@ -91,6 +91,7 @@ add_library(lynx_core STATIC
     src/core/RackRenderer.cpp
     src/core/RenderAhead.cpp
     src/core/RollingAudioLog.cpp
+    src/core/LiveListen.cpp
     src/core/ChordReadout.cpp
     src/core/LoadTrace.cpp
     src/core/CacheCheck.cpp # round 190tg: the disk caches' integrity check (xxHash, third_party/xxhash)
@@ -665,6 +666,8 @@ if(LYNX_BUILD_APP)
         src/engine/DeviceChangeTest.cpp
         src/engine/ShortExportTest.cpp
         src/engine/ExportParityTest.cpp
+        src/engine/ListenService.cpp
+        src/engine/ListenSelfTest.cpp
         src/engine/InsertRecord190ubTest.cpp
         src/engine/SamplerPitch190udTest.cpp
         src/engine/TempoStretch190unTest.cpp

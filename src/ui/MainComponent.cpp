@@ -4623,6 +4623,8 @@ void MainComponent::loadUiSettings()
         }
         else if (key == "audioLogPreEffects")
             engine.getRollingLog().setPosition (on ? RollingAudioLog::Position::preEffects : RollingAudioLog::Position::postEffects);
+        else if (key == "audioLogPostFader" && on) // (remote-api-ui: after audioLogPreEffects, which older builds read as 0 = post effects)
+            engine.getRollingLog().setPosition (RollingAudioLog::Position::postFader);
         else if (key == "chordDelayMs")
             chordReadout.setDelayMs ((std::uint32_t) line.fromFirstOccurrenceOf ("=", false, false).trim().getLargeIntValue());
         else if (key == "chordRoman")
@@ -5030,6 +5032,7 @@ void MainComponent::saveUiSettings()
                                       + "\naudioLogEnabled=" + juce::String (engine.getRollingLog().isEnabled() ? 1 : 0)
                                       + "\naudioLogSeconds=" + juce::String (engine.getRollingLog().lengthSeconds())
                                       + "\naudioLogPreEffects=" + juce::String (engine.getRollingLog().getPosition() == RollingAudioLog::Position::preEffects ? 1 : 0)
+                                      + "\naudioLogPostFader=" + juce::String (engine.getRollingLog().getPosition() == RollingAudioLog::Position::postFader ? 1 : 0)
                                       + "\nchordDelayMs=" + juce::String ((std::int64_t) chordReadout.getDelayMs())
                                       + "\nchordRoman=" + juce::String (chordReadout.getOptions().roman ? 1 : 0)
                                       + "\nchordNearHint=" + juce::String (chordShowNearHint ? 1 : 0)
@@ -9499,15 +9502,17 @@ void MainComponent::addAudioLoggerMenu (juce::PopupMenu& menu)
     lengthItem (tr ("5 minutes"), 5);
     lengthItem (tr ("10 minutes"), 10);
     settings.addSectionHeader (tr ("Recording position"));
-    const auto pre = log.getPosition() == RollingAudioLog::Position::preEffects;
+    const auto position = log.getPosition();
     auto positionItem = [&] (const juce::String& name, RollingAudioLog::Position p, bool ticked) {
         settings.addItem (name, true, ticked, [this, p] {
             engine.getRollingLog().setPosition (p);
             saveUiSettings();
         });
     };
-    positionItem (tr ("Pre effects"), RollingAudioLog::Position::preEffects, pre);
-    positionItem (tr ("Post effects, pre fader"), RollingAudioLog::Position::postEffects, ! pre);
+    positionItem (tr ("Pre effects"), RollingAudioLog::Position::preEffects, position == RollingAudioLog::Position::preEffects);
+    positionItem (tr ("Post effects, pre fader"), RollingAudioLog::Position::postEffects, position == RollingAudioLog::Position::postEffects);
+    // (remote-api-ui) what leaves the Master, with its volume, pan and mute: what Remote Control's listen hears
+    positionItem (tr ("Post fader"), RollingAudioLog::Position::postFader, position == RollingAudioLog::Position::postFader);
     menu.addSubMenu (tr ("Settings"), settings);
     menu.addItem (tr ("Dump to audio editor"), on, false, [this] { dumpAudioLog(); });
 }

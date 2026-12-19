@@ -31,8 +31,13 @@ void RollingAudioLog::stopCompletely() noexcept
         std::this_thread::yield();
 }
 
-void RollingAudioLog::store (const float* l, const float* r, std::size_t n) noexcept
+void RollingAudioLog::store (Position at, const float* l, const float* r, std::size_t n) noexcept
 {
+    if (at != storedAt) // another recording position: what is in the ring so far is not this one's
+    {
+        storedAt = at;
+        segmentFrames = 0;
+    }
     // both channels within the level? stops at the first sample that isn't (at once, while music plays)
     auto silent = true;
     for (std::size_t i = 0; i < n && silent; ++i)
@@ -46,18 +51,20 @@ void RollingAudioLog::store (const float* l, const float* r, std::size_t n) noex
     const auto count = std::min (n, capacity);
     const auto skip = n - count;
     auto* out = samples.get();
-    auto at = head;
+    auto w = head;
     for (std::size_t i = 0; i < count; ++i)
     {
-        out[at * 2] = l[skip + i];
-        out[at * 2 + 1] = r[skip + i];
-        if (++at == capacity)
-            at = 0;
+        out[w * 2] = l[skip + i];
+        out[w * 2 + 1] = r[skip + i];
+        if (++w == capacity)
+            w = 0;
     }
-    head = at;
+    head = w;
+    segmentFrames += count;
+    filledFrames += count;
 }
 
-void RollingAudioLog::pushBlock (const float* l, const float* r, int n) noexcept
+void RollingAudioLog::pushBlock (Position at, const float* l, const float* r, int n) noexcept
 {
     writing.store (true, std::memory_order_seq_cst);
     if (active.load (std::memory_order_seq_cst) && l != nullptr && n > 0)
@@ -69,14 +76,17 @@ void RollingAudioLog::pushBlock (const float* l, const float* r, int n) noexcept
         {
             if (spillUsed > 0) // what came during a pause goes first
             {
-                store (spill.get(), spill.get() + spillCapacity, spillUsed);
+                store (spillAt, spill.get(), spill.get() + spillCapacity, spillUsed);
                 spillUsed = 0;
             }
-            store (l, r, (std::size_t) n);
+            store (at, l, r, (std::size_t) n);
         }
         else
         {
             // the control side has the ring for a moment: keep the audio aside rather than lose it or wait
+            if (spillUsed > 0 && spillAt != at) // (another position meanwhile: only the newest position's audio waits)
+                spillUsed = 0;
+            spillAt = at;
             const auto count = std::min ((std::size_t) n, spillCapacity - spillUsed);
             std::copy_n (l, count, spill.get() + spillUsed);
             std::copy_n (r, count, spill.get() + spillCapacity + spillUsed);
@@ -116,6 +126,8 @@ void RollingAudioLog::reallocate (std::size_t frames, bool keep)
             samples[i * 2 + 1] = old[from * 2 + 1];
         }
         head = kept % capacity;
+        filledFrames = std::min (filledFrames, kept);
+        segmentFrames = std::min (segmentFrames, kept);
         startWriter();
         return; // `old` goes here, off the audio thread
     }
@@ -137,6 +149,8 @@ void RollingAudioLog::reallocate (std::size_t frames, bool keep)
     spillUsed = 0;
     head = 0;
     silentFrames = 0;
+    segmentFrames = 0;
+    filledFrames = 0;
     silenceLimit = (std::int64_t) (rate * silenceHoldSeconds);
     lost.store (0, std::memory_order_relaxed);
     if (samples != nullptr)
@@ -242,5 +256,37 @@ bool RollingAudioLog::dump (Dump& out)
     }
     out.rate = rate;
     return true;
+}
+
+void RollingAudioLog::latest (std::size_t maxFrames, Latest& out)
+{
+    const std::lock_guard<std::mutex> lock (control);
+    out = {};
+    out.enabled = enabled;
+    out.rate = rate;
+    out.position = position.load (std::memory_order_relaxed);
+    if (samples == nullptr || capacity == 0)
+        return;
+
+    // made before the writer stops; the pause is only the copy of what is returned
+    const auto wanted = std::min (maxFrames, capacity);
+    out.left.resize (wanted);
+    out.right.resize (wanted);
+    stopWriter();
+    const auto storedPosition = storedAt;
+    // the frames of the current position the ring holds: none if the writer has not stored at the position chosen now
+    auto available = storedPosition == out.position ? std::min ({ segmentFrames, filledFrames, capacity }) : (std::size_t) 0;
+    const auto n = std::min (available, wanted);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        const auto from = (head + capacity - n + i) % capacity;
+        out.left[i] = samples[from * 2];
+        out.right[i] = samples[from * 2 + 1];
+    }
+    out.lost = lost.load (std::memory_order_relaxed);
+    startWriter();
+    out.left.resize (n);
+    out.right.resize (n);
+    out.available = available;
 }
 } // namespace lynx

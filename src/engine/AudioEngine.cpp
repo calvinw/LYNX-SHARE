@@ -6157,6 +6157,10 @@ void AudioEngine::publishSong()
     updateLinearSong(); // (round 190us: the Clip-launch layout plays on past the song's end unless the loop region loops)
     transport.publishMarkers (makeMarkerPlan (song)); // FL's marker actions (loop, skip, pause, start...)
     transport.songStart.store ((double) song.performanceZoneEnd());
+    // (remote-api-ui) live listening's Pattern-mode loop: the current pattern's length, as the scheduler loops it
+    meters.listen.setPatternLoop (song.patterns.empty() ? 0
+                                  : std::max<std::int64_t> (1, song.patterns[(std::size_t) std::clamp (song.currentPattern, 0, (int) song.patterns.size() - 1)]
+                                                                   .effectiveLength (song.meter())));
 
     const loadtrace::Scope buildTiming ("rack_build");
     auto factories = rackFactories();
@@ -8844,6 +8848,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         for (int ch = 0; ch < numOutputChannels; ++ch)
             if (outputChannelData[ch] != nullptr)
                 juce::FloatVectorOperations::clear (outputChannelData[ch], numSamples);
+        meters.listen.interrupted(); // (remote-api-ui: no Master audio in this block)
         return;
     }
 
@@ -8940,6 +8945,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         const auto regionOn = ! throughRegion && transport.loopEnd.load (std::memory_order_relaxed) > transport.loopStart.load (std::memory_order_relaxed);
         const auto songWrap = regionOn ? loopStart : juce::jlimit (loopStart, juce::jmax (loopStart, loopEnd - 1.0), (double) rtMarkers.wrapTo);
 
+        auto listenWrappedAtStart = false, listenWrappedAtEnd = false, listenJumpedAtEnd = false; // (remote-api-ui: listen.*)
         if (looping)
         {
             // before the loop, play normally until reaching it; past the end, jump back to the start
@@ -8949,6 +8955,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             {
                 position = songWrap;
                 transport.positionTicks.store (position, std::memory_order_relaxed);
+                listenWrappedAtStart = true;
             }
 
             n = transportSamplesUntil (position, loopEnd, tps, n);
@@ -9059,6 +9066,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
         transport.callbackOffset.store (done, std::memory_order_relaxed);
         transport.callbackPlaying.store (playing, std::memory_order_relaxed); // (round 190hn: the rack plays what this part plays)
         transport.inDeviceCallback.store (true, std::memory_order_relaxed);
+        const auto listenStartTick = transport.positionTicks.load (std::memory_order_relaxed); // (remote-api-ui: what the rack renders from)
         player.audioDeviceIOCallbackWithContext (inputs.data(), numInputChannels, outputs.data(), numOutputChannels, n, context);
         transport.inDeviceCallback.store (false, std::memory_order_relaxed);
         routeOutputs (outputs.data(), numOutputChannels, n);
@@ -9181,6 +9189,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             if (pendingDue && transportReached (position, pendingAt))
             {
                 position = transport.pendingJumpTo.load (std::memory_order_relaxed);
+                listenJumpedAtEnd = true;
                 transport.pendingJumpAt.store (-1.0, std::memory_order_relaxed);
                 markerEvents.fetch_add (1, std::memory_order_relaxed);
                 transport.userJumps.fetch_add (1, std::memory_order_relaxed);
@@ -9207,11 +9216,13 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
                     transport.playing.store (false, std::memory_order_relaxed); // the rest of the block plays stopped
                 }
                 position = (double) markerJump->to;
+                listenJumpedAtEnd = true;
                 transport.userJumps.fetch_add (1, std::memory_order_relaxed);
             }
             else if (looping && transportReached (position, loopEnd))
             {
                 position = songWrap;
+                listenWrappedAtEnd = true;
                 // loop recording: where this pass ends in the takes (round 163)
                 if (const auto frames = takeFrames.load (std::memory_order_relaxed); frames > 0 && takeStartTick.load (std::memory_order_relaxed) >= 0.0)
                     if (const auto k = takeWrapCount.load (std::memory_order_relaxed); k < (int) takeWraps.size())
@@ -9222,6 +9233,30 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
             }
 
             transport.positionTicks.store (position, std::memory_order_relaxed);
+        }
+
+        // (remote-api-ui) live listening: this sub-block's Master frames were pushed during the render above; where the
+        // transport stood and whether it wrapped back after them (core/LiveListen.h)
+        if (meters.listen.state() != LiveListen::State::idle)
+        {
+            LiveListen::SubBlock lb;
+            lb.frames = n;
+            lb.playing = playing;
+            lb.startTick = listenStartTick;
+            lb.endTick = transport.positionTicks.load (std::memory_order_relaxed);
+            lb.tps = tps;
+            lb.songMode = transport.songMode.load (std::memory_order_relaxed);
+            lb.looping = looping;
+            lb.regionOn = regionOn;
+            lb.loopEnd = loopEnd;
+            lb.wrapTo = songWrap;
+            lb.wrappedAtStart = listenWrappedAtStart;
+            lb.wrappedAtEnd = listenWrappedAtEnd;
+            lb.jumpedAtEnd = listenJumpedAtEnd;
+            lb.userJumps = transport.userJumps.load (std::memory_order_relaxed);
+            lb.linearPattern = liveInput.patternOrigin.load (std::memory_order_relaxed) >= 0.0;
+            lb.latency = juce::jmax (0, masterPdcSamples.load (std::memory_order_relaxed));
+            meters.listen.endSubBlock (lb);
         }
 
         // the count-in's part of the block is over: what is left of it, or playback from here
@@ -9283,6 +9318,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const* inputCha
 void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
 {
     rtStats.deviceRestarted();
+    meters.listen.deviceRestarted(); // (remote-api-ui: a capture in progress ends; its frames would not line up)
     // (round 190ok: LYNX_SAFE_OVERLOADS="share=…,max=…,window=…,late=…,ui=0|1": the guard's numbers for an A/B)
     if (const auto spec = juce::SystemStats::getEnvironmentVariable ("LYNX_SAFE_OVERLOADS", {}); spec.isNotEmpty())
         overloadGuard.configure (spec.toRawUTF8());

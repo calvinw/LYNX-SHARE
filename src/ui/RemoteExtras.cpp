@@ -10,6 +10,7 @@
 #include "core/MixerOps.h"
 #include "core/SessionIds.h"
 #include "engine/AudioEngine.h"
+#include "engine/ListenService.h"
 #include "engine/RemoteControl.h"
 #include "engine/RemoteError.h"
 #include "engine/RemotePlaylistEdits.h"
@@ -453,7 +454,17 @@ juce::var routeMixer (AudioEngine& engine, const juce::var& args, const std::fun
     if (sidechain) result.getDynamicObject()->setProperty ("effectsListening", listening);
     return result;
 }
+std::unique_ptr<ListenService>& listenService()
+{
+    static std::unique_ptr<ListenService> service;
+    return service;
+}
 } // namespace
+
+void uninstall()
+{
+    listenService().reset();
+}
 
 void install (AudioEngine& engine, std::function<MainComponent*()> window)
 {
@@ -506,9 +517,22 @@ void install (AudioEngine& engine, std::function<MainComponent*()> window)
     ops.push_back ({ "mixer.route", [e] (const juce::var& args, const std::function<bool()>& cancelled) {
                         return routeMixer (*e, args, cancelled);
                     }, true });
+    // live listening (engine/ListenService.h): the Master after its fader, captured while playback goes on, to a WAV of
+    // LYNX's own. View/file operations: no project guards, nothing in the project or its history changes.
+    listenService() = std::make_unique<ListenService> (engine);
+    auto* listen = listenService().get();
+    ops.push_back ({ "listen.start", [listen] (const juce::var& args, const std::function<bool()>&) {
+                        return listen->start (args);
+                    } });
+    ops.push_back ({ "listen.status", [listen] (const juce::var& args, const std::function<bool()>&) {
+                        return listen->status (args);
+                    }, false, true });
+    ops.push_back ({ "listen.cancel", [listen] (const juce::var& args, const std::function<bool()>&) {
+                        return listen->cancel (args);
+                    } });
     // notesWhilePlaying / levelsWhilePlaying / editsWhilePlaying: the core's in-place changes (engine/RemoteControl.cpp,
     // AudioEngine::editSongRemoteTransaction, RemoteProjectControl, RemotePluginControl); the rest are here.
     RemoteControl::addOperations (std::move (ops), { "notesWhilePlaying", "tracksWhilePlaying", "levelsWhilePlaying", "browserSelection", "editsWhilePlaying",
-                                                     "playlistAudio", "mixerRouting" });
+                                                     "playlistAudio", "mixerRouting", "listen" });
 }
 } // namespace lynx::remoteextras

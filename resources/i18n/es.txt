@@ -7846,6 +7846,7 @@ countries: es mx ar co cl pe ve
 "Recording position" = "Posición de grabación"
 "Pre effects" = "Antes de los efectos"
 "Post effects, pre fader" = "Después de los efectos, antes del fader"
+"Post fader" = "Después del fader"
 "Dump to audio editor" = "Volcar al editor de audio"
 "Audio logger is empty" = "El registro de audio está vacío"
 "The audio logger doesn't contain any audio at the moment" = "El registro de audio no contiene audio en este momento"
