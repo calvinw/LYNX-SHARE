@@ -1746,6 +1746,120 @@ void AudioEngine::seek (double ticks) noexcept
     transport.seekRequest.store (juce::jmax (0.0, ticks));
 }
 
+void AudioEngine::publishPlaybackRange()
+{
+    // (remote-api-ui) a section played once (transport.playSection) plays through the loop region and pauses at its end
+    const auto auditioning = sectionAudition.active;
+    const auto loops = song.loopPlays() && ! auditioning;
+    transport.songMode.store (song.mode == PlayMode::song);
+    transport.loopStart.store (loops ? (double) song.loopStart : 0.0); // (round 190cg: the loop switch off = the range stays in the Song, playback runs through)
+    transport.loopEnd.store (loops ? (double) song.loopEnd : 0.0);
+    transport.songEnd.store ((double) songwrap::wrapLength (song)); // (round 190uq: 0 = an empty song never wraps: no jump ends the voices)
+    updateLinearSong(); // (round 190us: the Clip-launch layout plays on past the song's end unless the loop region loops)
+    auto plan = makeMarkerPlan (song); // FL's marker actions (loop, skip, pause, start...)
+    if (auditioning && plan.count < MarkerPlan::maxJumps)
+    {
+        // (beginSectionAudition made sure no other action lies in (start, end])
+        auto at = 0;
+        while (at < plan.count && plan.jumps[(std::size_t) at].at < sectionAudition.end)
+            ++at;
+        for (auto i = plan.count; i > at; --i)
+            plan.jumps[(std::size_t) i] = plan.jumps[(std::size_t) i - 1];
+        plan.jumps[(std::size_t) at] = { sectionAudition.end, MarkerJump::Kind::pause, sectionAudition.end };
+        ++plan.count;
+    }
+    transport.publishMarkers (plan);
+    transport.songStart.store ((double) song.performanceZoneEnd());
+}
+
+juce::String AudioEngine::beginSectionAudition (std::int64_t start, std::int64_t end)
+{
+    if (start < 0 || end <= start)
+        return "the section is empty";
+    if (transport.recording.load() || isRecordingAudioTakes())
+        return "Stop recording first: a section can't be auditioned while recording";
+    if (song.performanceMode)
+        return "Performance mode is on: its song starts at the Start marker, so a section can't be played once";
+    if (recordOptions.waitForInput && ! recordOptions.waitOnlyWhenRecording)
+        return "\"Wait for input\" is on for plain playback: turn it off (or make it \"only when recording\") to play a section once";
+    const auto plan = makeMarkerPlan (song);
+    if (plan.count >= MarkerPlan::maxJumps)
+        return "The arrangement has too many marker actions to add a stop";
+    for (int i = 0; i < plan.count; ++i)
+    {
+        const auto& j = plan.jumps[(std::size_t) i];
+        if (j.at > start && j.at <= end && j.kind != MarkerJump::Kind::metronome)
+            return "A marker action (loop, skip, pause or stop) lies inside the section: it would not play straight through";
+    }
+    if (sectionAudition.active)
+        endSectionAudition ("replaced");
+    static std::uint64_t ids = 0;
+    sectionAudition = {};
+    sectionAudition.active = true;
+    sectionAudition.start = start;
+    sectionAudition.end = end;
+    sectionAudition.id = ++ids;
+    sectionAudition.projectId = song.projectId;
+    sectionAudition.arrangement = song.currentArrangement;
+    sectionAudition.loopStart = song.loopStart;
+    sectionAudition.loopEnd = song.loopEnd;
+    sectionAudition.loopOff = song.loopOff;
+    sectionAudition.userJumps = transport.userJumps.load();
+    if (song.mode != PlayMode::song)
+        editSong ([] (Song& s) { s.mode = PlayMode::song; }, false); // (publishes the range with the stop)
+    else
+        publishPlaybackRange();
+    seek ((double) start);
+    startPlayback();
+    return {};
+}
+
+void AudioEngine::endSectionAudition (const juce::String& why)
+{
+    if (! sectionAudition.active)
+        return;
+    sectionAudition.active = false;
+    sectionAudition.endedBecause = why;
+    publishPlaybackRange(); // the real loop range and marker table again
+}
+
+void AudioEngine::updateSectionAudition()
+{
+    auto& a = sectionAudition;
+    if (! a.active)
+        return;
+    const auto playing = transport.playing.load();
+    const auto jumps = transport.userJumps.load();
+    if (song.projectId != a.projectId)
+        return endSectionAudition ("projectChanged");
+    if (song.currentArrangement != a.arrangement)
+        return endSectionAudition ("arrangementChanged");
+    if (song.loopStart != a.loopStart || song.loopEnd != a.loopEnd || song.loopOff != a.loopOff)
+        return endSectionAudition ("loopChanged"); // (a newer loop edit wins; the Song's own range was never changed)
+    if (song.mode != PlayMode::song)
+        return endSectionAudition ("modeChanged");
+    if (! a.sawPlaying)
+    {
+        if (playing && jumps != a.userJumps) // (its own seek has been applied)
+        {
+            a.sawPlaying = true;
+            a.userJumps = jumps;
+        }
+        else if (! playing && jumps != a.userJumps && transport.positionTicks.load() >= (double) a.end - 0.5)
+            endSectionAudition ("reachedEnd"); // (it played through between two looks)
+        else if (++a.waitTicks > 90) // (about 3 s: the device never started it)
+            endSectionAudition ("didNotStart");
+        return;
+    }
+    if (! playing)
+    {
+        const auto at = transport.positionTicks.load();
+        return endSectionAudition (at >= (double) a.end - 0.5 ? "reachedEnd" : "stopped");
+    }
+    if (jumps != a.userJumps)
+        endSectionAudition ("seek");
+}
+
 void AudioEngine::copyScope (float* destination, int count) const noexcept
 {
     count = juce::jmin (count, scopeSize);
@@ -6150,13 +6264,7 @@ void AudioEngine::publishSong()
         transport.signatureCount.store (count, std::memory_order_relaxed);
         transport.signatureVersion.fetch_add (1, std::memory_order_acq_rel); // even: ready
     }
-    transport.songMode.store (song.mode == PlayMode::song);
-    transport.loopStart.store (song.loopPlays() ? (double) song.loopStart : 0.0); // (round 190cg: the loop switch off = the range stays in the Song, playback runs through)
-    transport.loopEnd.store (song.loopPlays() ? (double) song.loopEnd : 0.0);
-    transport.songEnd.store ((double) songwrap::wrapLength (song)); // (round 190uq: 0 = an empty song never wraps: no jump ends the voices)
-    updateLinearSong(); // (round 190us: the Clip-launch layout plays on past the song's end unless the loop region loops)
-    transport.publishMarkers (makeMarkerPlan (song)); // FL's marker actions (loop, skip, pause, start...)
-    transport.songStart.store ((double) song.performanceZoneEnd());
+    publishPlaybackRange();
     // (remote-api-ui) live listening's Pattern-mode loop: the current pattern's length, as the scheduler loops it
     meters.listen.setPatternLoop (song.patterns.empty() ? 0
                                   : std::max<std::int64_t> (1, song.patterns[(std::size_t) std::clamp (song.currentPattern, 0, (int) song.patterns.size() - 1)]
@@ -7242,6 +7350,7 @@ void AudioEngine::timerCallback()
     }
     rt::promotePending(); // Linux: real-time priority for the audio threads seen since the last tick (round 161)
     updateAudition(); // (round 190ao: the preset audition's note starts and ends here)
+    updateSectionAudition(); // (remote-api-ui: transport.playSection)
     applyControllers();
     pumpGrossBeatPicks();
     controllerIo.pump (controllerLearnTick); // (controller profiles, round 190aw)

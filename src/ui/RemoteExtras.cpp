@@ -14,6 +14,7 @@
 #include "engine/RemoteControl.h"
 #include "engine/RemoteError.h"
 #include "engine/RemotePlaylistEdits.h"
+#include "engine/RemoteTimeline.h"
 #include "ui/MainComponent.h"
 #include "ui/RemoteSounds.h"
 
@@ -530,9 +531,11 @@ void install (AudioEngine& engine, std::function<MainComponent*()> window)
     ops.push_back ({ "listen.cancel", [listen] (const juce::var& args, const std::function<bool()>&) {
                         return listen->cancel (args);
                     } });
+    // Playlist markers, sections, the loop range and section playback (engine/RemoteTimeline.h)
+    remotetimeline::addOperations (engine, ops);
     // notesWhilePlaying / levelsWhilePlaying / editsWhilePlaying: the core's in-place changes (engine/RemoteControl.cpp,
     // AudioEngine::editSongRemoteTransaction, RemoteProjectControl, RemotePluginControl); the rest are here.
     RemoteControl::addOperations (std::move (ops), { "notesWhilePlaying", "tracksWhilePlaying", "levelsWhilePlaying", "browserSelection", "editsWhilePlaying",
-                                                     "playlistAudio", "mixerRouting", "listen" });
+                                                     "playlistAudio", "mixerRouting", "listen", "playlistMarkers", "sectionPlayback" });
 }
 } // namespace lynx::remoteextras

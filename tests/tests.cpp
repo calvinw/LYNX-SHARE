@@ -18296,3 +18296,4 @@ TEST (fl_low_lifter_matches_fl_engine)
 #include "QuickWins190vtTests.inc" // round 190vt: the 0.1.34 REA quick wins (FL, Live, FL Studio Mobile)
 #include "Startup190vuTests.inc" // round 190vu (issue #433): a start that does not finish makes the next one a safe start (core/StartupGuard.h)
 #include "LiveListenTests.inc" // fork remote-api-ui: live listening (core/LiveListen.h) and the Audio logger's post-fader position
+#include "PlaylistTimelineTests.inc" // fork remote-api-ui: Playlist markers as sections, bar / beat positions (core/PlaylistTimeline.h)

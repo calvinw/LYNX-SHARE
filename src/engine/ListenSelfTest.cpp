@@ -25,6 +25,7 @@
 #include "engine/ChannelRackProcessor.h"
 #include "engine/ListenService.h"
 #include "engine/RemoteError.h"
+#include "engine/RemoteTimeline.h"
 #include "core/Utf8Path.h"
 
 #include <filesystem>
@@ -244,6 +245,56 @@ Song listenSong (const juce::File& folder)
     s.loopOff = false;
     s.mode = PlayMode::song;
     s.currentPattern = 1;
+    return s;
+}
+
+// The Playlist markers plan's fixture: 16 bars of 4/4 at 90 BPM, Intro (bars 1-4: onsets on every beat), Verse
+// (5-8: clicks on every beat), Hook (9-16: a 1 kHz tone at each bar's start), with markers Intro, Verse and Hook.
+Song markersSong (const juce::File& folder)
+{
+    Song s;
+    s.bpm = 90.0;
+    s.mixer = Song::defaultMixer (4);
+    s.mixer[0].effects.clear();
+    const char* names[] = { "Onset", "Click", "Tone" };
+    const char* files[] = { "onset.wav", "click.wav", "tone.wav" };
+    for (int c = 0; c < 3; ++c)
+    {
+        ChannelDef ch;
+        ch.instrument = InstrumentKind::sampler;
+        ch.samplePath = folder.getChildFile (files[c]).getFullPathName().toStdString();
+        ch.name = names[c];
+        ch.volume = 0.78f;
+        ch.mixerTrack = c + 1;
+        s.channels.push_back (ch);
+    }
+    for (int p = 0; p < 3; ++p)
+    {
+        auto& pattern = s.patterns.emplace_back();
+        pattern.name = names[p];
+        pattern.lengthTicks = 4 * bar;
+        for (int b = 0; b < 4; ++b)
+            if (p == 2)
+                pattern.notes.push_back ({ (std::int64_t) b * bar, bar / 2, 2, 69, 0.8f });
+            else
+                for (int beat = 0; beat < 4; ++beat)
+                    pattern.notes.push_back ({ (std::int64_t) b * bar + beat * ppq, ppq / 8, p, 60, 0.8f });
+        pattern.sortNotes();
+    }
+    for (const auto [pattern, at] : { std::pair<int, int> { 0, 0 }, { 1, 4 }, { 2, 8 }, { 2, 12 } })
+    {
+        Clip c;
+        c.pattern = pattern;
+        c.track = pattern;
+        c.start = (std::int64_t) at * bar;
+        c.length = 4 * bar;
+        s.playlist.push_back (c);
+    }
+    s.addMarker ({ 0, "Intro", 0, 4 });
+    s.addMarker ({ 4 * bar, "Verse", 0, 4 });
+    s.addMarker ({ 8 * bar, "Hook", 0, 4 });
+    s.mode = PlayMode::song;
+    s.projectId = "markers-fixture";
     return s;
 }
 
@@ -834,6 +885,261 @@ juce::String AudioEngine::listenSelfTest (const std::function<void (const juce::
         logger.setEnabled (false);
         live.stop();
     });
+
+    // ---- 9. Playlist markers, sections, the loop and section playback (engine/RemoteTimeline.h) ------------------
+    // The operations' handlers, called as the dispatcher calls them after its project guards (those are tested end to
+    // end by the MCP's tests); the playback against the stand-in device's output.
+    struct Ops
+    {
+        std::vector<RemoteControl::Operation> list;
+        juce::var call (const char* name, const juce::var& args, juce::String* code = nullptr)
+        {
+            if (code != nullptr) code->clear();
+            for (auto& o : list)
+                if (o.name == name)
+                {
+                    try { return o.handler (args, {}); }
+                    catch (const RemoteError& e) { if (code != nullptr) *code = juce::String (e.code) + ": " + e.what(); return {}; }
+                }
+            if (code != nullptr) *code = "missing";
+            return {};
+        }
+    };
+    const double verseEnd = 8.0 * bar, verseStart = 4.0 * bar;
+    session (48000.0, 441, "Playlist markers: timeline, marker edits, loops, seek", [&] (AudioEngine& live, ListenService& service, Recording& rec) {
+        Ops ops;
+        remotetimeline::addOperations (live, ops.list);
+        juce::String code;
+        live.setSong (markersSong (folder));
+        pump (live, 20);
+        auto t = ops.call ("playlist.timeline", {});
+        auto sections = t["sections"];
+        check (sections.size() == 3 && sections[1]["name"] == "Verse" && (juce::int64) sections[1]["startTicks"] == 15360 && (juce::int64) sections[1]["endTicks"] == 30720
+                   && (int) sections[1]["startBar"] == 5 && (int) sections[1]["endBar"] == 8,
+               "timeline: Verse is bars 5-8, ticks [15360, 30720)");
+        check ((juce::int64) sections[2]["endTicks"] == 61440 && (int) sections[2]["endBar"] == 16 && (juce::int64) t["songEnd"]["tick"] == 61440,
+               "timeline: the last section (Hook) runs to the song's end, bar 16");
+        check (t["playback"]["kind"] == "wholeSong" && ! (bool) t["loop"]["stored"], "timeline: no loop stored, the whole song repeats");
+
+        // marker edits: one undo step each; a no-op and refusals none
+        auto stamp = live.getSongStamp();
+        auto added = ops.call ("playlist.marker", object ({ { "action", "add" }, { "name", "Outro" }, { "bar", 13 } }), &code);
+        t = ops.call ("playlist.timeline", {});
+        check (code.isEmpty() && (juce::int64) added["marker"]["tick"] == 46080 && (int) t["sections"][2]["endBar"] == 12 && t["sections"].size() == 4,
+               "add Outro at bar 13: the Hook becomes bars 9-12 (" + code + ")");
+        live.undo();
+        pump (live, 2);
+        t = ops.call ("playlist.timeline", {});
+        check (t["sections"].size() == 3 && (int) t["sections"][2]["endBar"] == 16, "undo takes the marker away in one step: Hook is 9-16 again");
+        live.redo();
+        pump (live, 2);
+        check (ops.call ("playlist.timeline", {})["sections"].size() == 4, "redo puts it back");
+        ops.call ("playlist.marker", object ({ { "action", "rename" }, { "marker", "outro" }, { "newName", "Bridge" } }), &code);
+        check (code.isEmpty() && ops.call ("playlist.timeline", {})["sections"][3]["name"] == "Bridge", "rename by a case-insensitive name (" + code + ")");
+        stamp = live.getSongStamp();
+        auto same = ops.call ("playlist.marker", object ({ { "action", "rename" }, { "marker", "Bridge" }, { "newName", "Bridge" } }), &code);
+        check (code.isEmpty() && ! (bool) same["changed"] && live.getSongStamp() == stamp, "renaming to the same name: no change, no revision");
+        ops.call ("playlist.marker", object ({ { "action", "add" }, { "name", "verse" }, { "bar", 3 } }), &code);
+        check (code.startsWith ("conflict"), "a duplicate name is refused (" + code + ")");
+        ops.call ("playlist.marker", object ({ { "action", "add" }, { "name", "Other" }, { "bar", 5 } }), &code);
+        check (code.startsWith ("conflict"), "a second plain marker at the same position is refused (" + code + ")");
+        ops.call ("playlist.marker", object ({ { "action", "add" }, { "name", "Bad" }, { "bar", 5 }, { "tick", 0 } }), &code);
+        check (code.startsWith ("invalid"), "bar and tick together are refused (" + code + ")");
+        ops.call ("playlist.marker", object ({ { "action", "add" }, { "name", "Bad" }, { "bar", 1.5 } }), &code);
+        check (code.startsWith ("invalid"), "a fractional bar is refused (" + code + ")");
+        ops.call ("playlist.marker", object ({ { "action", "delete" }, { "marker", object ({ { "index", 1 }, { "tick", 1 }, { "name", "Verse" } }) } }), &code);
+        check (code.startsWith ("changed"), "a stale {index, tick, name} reference is refused (" + code + ")");
+        live.editSong ([] (Song& s) { s.addMarker ({ 2 * bar, "", 3, 4 }); s.addMarker ({ 2 * bar, "", 4, 4 }); }); // (a signature, then back to 4/4)
+        auto sig = -1;
+        for (int i = 0; i < (int) live.getSong().markers().size(); ++i)
+            if (live.getSong().markers()[(std::size_t) i].isSignature()) sig = i;
+        const auto& sm = live.getSong().markers()[(std::size_t) juce::jmax (0, sig)];
+        ops.call ("playlist.marker", object ({ { "action", "delete" }, { "marker", object ({ { "index", sig }, { "tick", (juce::int64) sm.tick }, { "name", "" } }) } }), &code);
+        check (code.startsWith ("protected"), "a time signature marker is listed but protected (" + code + ")");
+        live.undo(); // (the signatures)
+        stamp = live.getSongStamp();
+        ops.call ("playlist.marker", object ({ { "action", "delete" }, { "marker", "Bridge" } }), &code);
+        check (code.isEmpty() && ops.call ("playlist.timeline", {})["sections"].size() == 3 && live.getSongStamp() != stamp, "delete Bridge (" + code + ")");
+
+        // loops: a section and its bars give the same range; the second is a no-op
+        auto loop = ops.call ("playlist.loop", object ({ { "action", "section" }, { "marker", "Verse" } }), &code);
+        check (code.isEmpty() && (juce::int64) loop["loop"]["startTicks"] == 15360 && (juce::int64) loop["loop"]["endTicks"] == 30720 && (bool) loop["seeked"]
+                   && ! (bool) loop["playing"],
+               "loop_section(Verse) while stopped: [15360, 30720), the playhead moved into it, still stopped (" + code + ")");
+        stamp = live.getSongStamp();
+        loop = ops.call ("playlist.loop", object ({ { "action", "set" }, { "startBar", 5 }, { "endBar", 8 } }), &code);
+        check (code.isEmpty() && ! (bool) loop["changed"] && live.getSongStamp() == stamp && (juce::int64) loop["loop"]["endTicks"] == 30720,
+               "set_loop(5, 8) is the same range: no change, no revision");
+        pump (live, 3);
+        t = ops.call ("playlist.timeline", {});
+        check (t["playback"]["kind"] == "loopRegion" && (juce::int64) t["playback"]["range"]["startTicks"] == 15360, "the engine follows the loop region");
+
+        // playing the loop: listen(loops=2) is exactly two passes of bars 5-8, the join at 512000 frames (10.667 s)
+        live.play();
+        pump (live, 10);
+        checkLoops (live, service, rec, 2, [&] { return songWraps (rec, verseEnd); }, false, "listen(loops=2) on loop_section(Verse)");
+        const auto two = run (live, service, object ({ { "loops", 2 } }), &code);
+        check (two["loopKind"] == "loopRegion" && two["wrapOffsets"].size() == 1 && (juce::int64) two["wrapOffsets"][0] == 512000
+                   && (juce::int64) two["frames"] == 1024000,
+               "listen: loopRegion, one join at 512000 frames, 1024000 frames (" + juce::JSON::toString (two["wrapOffsets"], true) + ")");
+
+        // go to: inside the loop fine, outside refused with a hint
+        ops.call ("transport.gotoMarker", object ({ { "marker", "Hook" } }), &code);
+        check (code.startsWith ("conflict") && code.contains ("Clear the loop"), "go_to_marker(Hook) outside the loop: conflict (" + code + ")");
+
+        // clear while playing: playback goes on past bar 9, no restart, no clip edit; the song repeats as a whole
+        const auto clips = live.getSong().playlist.size();
+        loop = ops.call ("playlist.loop", object ({ { "action", "clear" } }), &code);
+        auto passed = false;
+        for (int i = 0; i < 400 && ! passed; ++i)
+        {
+            pump (live, 1);
+            passed = live.getTransport().positionTicks.load() > verseEnd + ppq;
+        }
+        check (code.isEmpty() && (bool) loop["changed"] && passed && live.getTransport().playing.load() && live.getSong().playlist.size() == clips,
+               "clear while playing: playback passes bar 9 without stopping, clips untouched");
+        stamp = live.getSongStamp();
+        loop = ops.call ("playlist.loop", object ({ { "action", "clear" } }), &code);
+        check (! (bool) loop["changed"] && live.getSongStamp() == stamp, "clearing again: no-op, no revision");
+        check (ops.call ("playlist.timeline", {})["playback"]["kind"] == "wholeSong", "after clearing the engine repeats the whole song");
+        const auto whole = run (live, service, object ({ { "loops", 1 } }), &code);
+        check (whole["loopKind"] == "wholeSong" && (juce::int64) whole["frames"] == 2048000, "listen() now: wholeSong, 16 bars = 2048000 frames (" + code + ")");
+
+        // go to while playing and stopped
+        auto go = ops.call ("transport.gotoMarker", object ({ { "marker", "Hook" } }), &code);
+        pump (live, 5);
+        check (code.isEmpty() && (bool) go["playing"] && live.getTransport().playing.load() && live.getTransport().positionTicks.load() >= 30720.0
+                   && live.getTransport().positionTicks.load() < 30720.0 + 4 * bar,
+               "go_to_marker(Hook) while playing: plays on from bar 9 (" + code + ")");
+        live.stop();
+        pump (live, 3);
+        go = ops.call ("transport.gotoMarker", object ({ { "marker", "Verse" } }), &code);
+        pump (live, 5);
+        check (code.isEmpty() && ! live.getTransport().playing.load() && live.getTransport().positionTicks.load() == 15360.0,
+               "go_to_marker(Verse) while stopped: the playhead is at bar 5, still stopped");
+
+        // Pattern mode and a switched-off stored range: loop_section turns both to what it needs and says so
+        live.editSong ([] (Song& s) { s.mode = PlayMode::pattern; s.loopStart = 0; s.loopEnd = 4 * bar; s.loopOff = true; }, false);
+        loop = ops.call ("playlist.loop", object ({ { "action", "section" }, { "marker", "Hook" }, { "startPlayback", true } }), &code);
+        pump (live, 5);
+        check (code.isEmpty() && (bool) loop["modeChanged"] && (bool) loop["enabledLoop"] && (bool) loop["startedPlayback"] && live.getSong().mode == PlayMode::song
+                   && ! live.getSong().loopOff && live.getTransport().playing.load() && live.getTransport().positionTicks.load() >= 30720.0,
+               "loop_section(Hook, start_playback) from Pattern mode with the range off: Song mode, loop on, playing from bar 9");
+        ops.call ("playlist.loop", object ({ { "action", "set" }, { "startBar", 15 }, { "endBar", 18 } }), &code);
+        check (code.startsWith ("invalid"), "a loop past the song's end is refused (" + code + ")");
+        ops.call ("playlist.loop", object ({ { "action", "set" }, { "startBar", 8 }, { "endBar", 5 } }), &code);
+        check (code.startsWith ("invalid"), "a reversed range is refused (" + code + ")");
+        ops.call ("playlist.loop", object ({ { "action", "set" }, { "startBar", 5 }, { "endBar", 8 }, { "speed", 2 } }), &code);
+        check (code.startsWith ("invalid"), "an unknown field is refused (" + code + ")");
+        live.stop();
+    });
+
+    // play a section once: the stop is the engine's, exact, and the loop range comes back
+    for (const auto block : { 441, 333 })
+        session (48000.0, block, "Playlist markers: play a section once", [&] (AudioEngine& live, ListenService&, Recording& rec) {
+            Ops ops;
+            remotetimeline::addOperations (live, ops.list);
+            juce::String code;
+            live.setSong (markersSong (folder));
+            pump (live, 20);
+            ops.call ("playlist.loop", object ({ { "action", "section" }, { "marker", "Verse" } }), &code); // (a loop region that must come back)
+            // where playback stopped: the block whose position ended on `end` while it played, and the output after it
+            auto stoppedAt = [&] (std::int64_t from, double end) {
+                const std::lock_guard<std::mutex> g (rec.lock);
+                for (const auto& f : rec.blocks)
+                    if (f.start >= from && f.playing && f.before < end && f.after == end && f.tps > 0.0)
+                        return f.start + (std::int64_t) std::ceil ((end - f.before - 1.0e-6) / f.tps);
+                return (std::int64_t) -1;
+            };
+            auto peak = [&] (std::int64_t from, std::int64_t count) {
+                const std::lock_guard<std::mutex> g (rec.lock);
+                float p = 0.0f;
+                for (auto i = juce::jmax<std::int64_t> (0, from); i < from + count && i < (std::int64_t) rec.l.size(); ++i)
+                    p = std::max (p, std::abs (rec.l[(std::size_t) i]));
+                return p;
+            };
+            auto waitEnd = [&] (int limit) {
+                for (int i = 0; i < limit && live.getSectionAudition().active; ++i)
+                    pump (live, 1);
+            };
+            const auto tempoChange = block == 333;
+            auto from = recorded (rec);
+            auto r = ops.call ("transport.playSection", object ({ { "marker", "Intro" } }), &code);
+            check (code.isEmpty() && (bool) r["audition"]["active"] && (juce::int64) r["range"]["endTicks"] == 15360, "play_section(Intro) starts (" + code + ")");
+            auto t = ops.call ("playlist.timeline", {});
+            check (t["playback"]["kind"] == "sectionOnce", "while it plays the timeline says sectionOnce");
+            if (tempoChange)
+            {
+                pump (live, 40);
+                live.editSong ([] (Song& s) { s.bpm = 120.0; }, false);
+            }
+            waitEnd (3000);
+            pump (live, 5);
+            const auto at = stoppedAt (from, verseStart);
+            check (! live.getSectionAudition().active && live.getSectionAudition().endedBecause == "reachedEnd" && ! live.getTransport().playing.load()
+                       && live.getTransport().positionTicks.load() == verseStart && at > 0,
+                   juce::String ("Intro played once and stopped exactly at bar 5") + (tempoChange ? ", the tempo changed on the way" : "")
+                       + " (ended: " + live.getSectionAudition().endedBecause + ")");
+            const auto after = peak (at, 24000);
+            const auto before = peak (at - 48000, 48000);
+            say ("        peak before the stop " + juce::String (before, 4) + ", after " + juce::String (after, 6));
+            check (at > 0 && before > 0.01f && after < 1.0e-4f, "nothing of the Verse sounds after the stop (its first click never plays)");
+            check (live.getTransport().loopStart.load() == verseStart && live.getTransport().loopEnd.load() == verseEnd && live.getSong().loopStart == 15360,
+                   "the loop region (the Verse) is back in the engine afterwards; the Song's range was never changed");
+            if (tempoChange)
+                live.editSong ([] (Song& s) { s.bpm = 90.0; }, false);
+
+            // a stop, a seek and a loop edit end it early, each restoring the range
+            ops.call ("transport.playSection", object ({ { "marker", "Hook" } }), &code);
+            pump (live, 20);
+            live.stop();
+            pump (live, 3);
+            check (! live.getSectionAudition().active && live.getSectionAudition().endedBecause == "stopped" && live.getTransport().loopEnd.load() == verseEnd,
+                   "Stop ends it early: ended stopped, the loop region back");
+            ops.call ("transport.playSection", object ({ { "startBar", 9 }, { "endBar", 12 } }), &code);
+            pump (live, 20);
+            live.seek (0.0);
+            pump (live, 5);
+            check (! live.getSectionAudition().active && live.getSectionAudition().endedBecause == "seek", "a seek ends it (" + live.getSectionAudition().endedBecause + ")");
+            live.stop();
+            ops.call ("transport.playSection", object ({ { "marker", "Hook" } }), &code);
+            pump (live, 20);
+            ops.call ("playlist.loop", object ({ { "action", "section" }, { "marker", "Intro" } }), &code);
+            pump (live, 3);
+            check (! live.getSectionAudition().active && live.getSectionAudition().endedBecause == "loopChanged" && live.getTransport().loopEnd.load() == verseStart
+                       && live.getTransport().playing.load(),
+                   "a new loop edit wins: it ends the audition, the new loop (Intro) plays on");
+            live.stop();
+            pump (live, 3);
+            // a project switch ends it; nothing is restored into the other project
+            ops.call ("transport.playSection", object ({ { "marker", "Hook" } }), &code);
+            pump (live, 10);
+            auto other = markersSong (folder);
+            other.projectId = "another-project";
+            live.setSong (other);
+            pump (live, 5);
+            check (! live.getSectionAudition().active && live.getSectionAudition().endedBecause == "projectChanged" && live.getTransport().loopEnd.load() == 0.0,
+                   "opening another project ends it; the other project's (empty) range is what plays");
+            live.stop();
+            pump (live, 3);
+            // no stop is left behind: plain playback runs through the old ends
+            live.seek (verseStart - ppq);
+            live.play();
+            from = recorded (rec);
+            for (int i = 0; i < 400 && live.getTransport().positionTicks.load() < verseEnd + ppq; ++i)
+                pump (live, 1);
+            check (live.getTransport().playing.load() && live.getTransport().positionTicks.load() > verseEnd, "afterwards plain playback runs through bars 5 and 9: no stop left behind");
+            live.stop();
+            // a marker action inside the section is refused, as is recording-free Performance mode
+            live.editSong ([] (Song& s) { Marker m { 10 * bar, "Jump", 0, 4 }; m.action = Marker::markerSkip; s.addMarker (m); });
+            ops.call ("transport.playSection", object ({ { "marker", "Hook" } }), &code);
+            check (code.startsWith ("unsupported") && ! live.getSectionAudition().active, "a marker action inside the section is refused (" + code + ")");
+            live.undo();
+            live.editSong ([] (Song& s) { s.performanceMode = true; }, false);
+            ops.call ("transport.playSection", object ({ { "marker", "Hook" } }), &code);
+            check (code.startsWith ("unsupported"), "Performance mode is refused (" + code + ")");
+            live.editSong ([] (Song& s) { s.performanceMode = false; }, false);
+        });
 
     // ---- 8. files: each profile's folder and cleanup to itself (disposable fixtures only) --------------------------
     say ("listen folders and cleanup (fixtures in " + folder.getFullPathName() + ")");

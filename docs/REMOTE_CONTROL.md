@@ -566,6 +566,37 @@ Self-test: `LYNX --listentest report.txt` plays the live engine on a stand-in
 audio device and checks every capture against the device's output, sample for
 sample (engine/ListenSelfTest.cpp).
 
+## Playlist markers, sections and the loop (calvinw/LYNX-SHARE remote-api-ui)
+
+Builds with the `playlistMarkers` capability read and edit the Playlist's time markers and loop range;
+`sectionPlayback` adds playing one section once. All work playing or stopped, for the current arrangement only.
+
+**Bars and ticks.** Bars and beats are 1-based and whole, as the ruler shows them (time signature markers included).
+A bar range is inclusive (`startBar: 5, endBar: 8` is four bars); a tick range is half-open `[startTicks, endTicks)`.
+An arrangement with bar override markers refuses bar positions (`unsupported`): give ticks there.
+
+**Sections.** A section runs from a plain named marker (no action, no time signature) to the next one, the last
+to the song's end. Time signatures, key changes, punch points and marker actions are listed but are not boundaries. A
+second plain named marker at the same tick starts no section and is reported in `duplicateSectionMarkers`.
+
+**Marker references.** A name (exact first, then a unique case-insensitive match; two matches are `ambiguous`, with
+the candidates in the message), or `{index, tick, name}` copied from `playlist.timeline` (`changed` when the marker
+now at that index differs). Writes take an optional `expectedArrangement`.
+
+| Operation | Guarded | What |
+|---|---|---|
+| `playlist.timeline` | no (read) | arrangement, ppq, bpm, meter, `barsReliable`, markers (`index`, `tick`, `bar`, `beat`, `name`, `kind`, `editable`), sections, `songEnd`, the stored `loop` (`stored`, `enabled` = the loop switch, `plays`), `playback` (`kind`: `pattern`, `loopRegion`, `wholeSong`, `sectionOnce`, `runsOn`, its `range`, `playing`, `position`), `audition`, `performanceMode` |
+| `playlist.marker` | yes | `action: "add"` with `name` and `tick` or `bar` (+ `beat`); `"rename"` with `marker`, `newName`; `"delete"` with `marker`. Plain markers only (`protected` otherwise). One undo step each; a rename to the same name changes nothing. A duplicate name, or a second plain marker at the same tick, is a `conflict` |
+| `playlist.loop` | yes | `action: "set"` with `startTicks`/`endTicks` or `startBar`/`endBar`; `"section"` with `marker` (+ `endMarker`); `"clear"`. Set/section store the range, switch the loop on and to Song mode (reported as `modeChanged`, `enabledLoop`); `startPlayback: true` starts from the range's start, otherwise playing or stopped stays as it is (the playhead moves to the start only when outside). Clear only empties the range. Not undo steps (as the ruler); the same range again is a no-op without a new revision |
+| `transport.gotoMarker` | yes | `marker`: seek to it in Song mode, keeping playing or stopped. A marker outside an active loop is a `conflict` |
+| `transport.playSection` | yes | a range as `playlist.loop` takes it (no `action`): plays it once from its start and stops exactly at its end (the engine's own pause marker; tempo changes included). The stored loop is not changed; the engine's loop region is suspended only for the audition and comes back after. A stop, a seek, a loop or mode edit, another arrangement or project ends it early (`audition.ended`: `reachedEnd`, `stopped`, `seek`, `loopChanged`, `modeChanged`, `arrangementChanged`, `projectChanged`, `didNotStart`). Refused while recording, in Performance mode, with "Wait for input", or with a marker action inside the range |
+
+Ranges must start before the song's end and may end at the end of the song's last bar at most. Performance mode
+refuses loops, seeks and sections (`unsupported`).
+
+`listen` captures the next whole pass of whatever loops (`loopKind: loopRegion` after a loop); it never chooses a
+section by itself.
+
 ## Independent example client
 
 [`examples/remote_control.py`](../examples/remote_control.py) uses only Python's

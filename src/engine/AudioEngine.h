@@ -494,6 +494,31 @@ public:
     void rewind() noexcept;
     void seek (double ticks) noexcept;
 
+    // (calvinw/LYNX-SHARE remote-api-ui, Remote Control transport.playSection) Plays [start, end) of the Playlist once:
+    // seeks to `start` in Song mode, plays, and stops exactly at `end` (a run-time Marker pause at `end` in the audio
+    // thread's marker table, the loop region played through). Nothing of it is in the Song or its history: the stop and
+    // the override end when playback stops (at `end` or by Stop), the playhead is moved by anyone else, the loop range,
+    // mode, arrangement or project changes, and the real range is published again. Message thread. Returns "" when it
+    // started, else why not.
+    struct SectionAudition
+    {
+        bool active = false;
+        std::int64_t start = 0, end = 0;
+        std::uint64_t id = 0;
+        // what it began with (a change to any of them ends it)
+        std::string projectId;
+        int arrangement = 0;
+        std::int64_t loopStart = 0, loopEnd = 0;
+        bool loopOff = false;
+        unsigned userJumps = 0; // the transport's jump count before its own seek
+        bool sawPlaying = false;
+        int waitTicks = 0;
+        juce::String endedBecause; // the last one's ending ("reachedEnd", "stopped", "seek", "loopChanged", ...)
+    };
+    juce::String beginSectionAudition (std::int64_t start, std::int64_t end);
+    void endSectionAudition (const juce::String& why = "cancelled");
+    const SectionAudition& getSectionAudition() const noexcept { return sectionAudition; }
+
     // Preview of an audio file (browser). An invalid/empty file stops the preview.
     void previewFile (const juce::File& file);
     // Round 190iz: the Browser's preview (FL's): from `startFraction` of the file (Shift+Click, a click on the preview
@@ -1889,6 +1914,9 @@ private:
     bool auditionSounding = false;
     double auditionAtMs = 0.0;
     void updateAudition();
+    void updateSectionAudition(); // (remote-api-ui: transport.playSection's end, from the timer)
+    void publishPlaybackRange();  // the loop range, song end and marker table the audio thread follows
+    SectionAudition sectionAudition;
     void logPlayedNote (int channel, int key, float velocity, bool on, double tick = -1.0, bool recorded = false);
     mutable juce::SpinLock scoreLogLock;             // MIDI thread and UI thread write, the UI reads
     scorelog::Log scoreLog;
