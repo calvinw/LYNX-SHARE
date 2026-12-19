@@ -10,8 +10,10 @@
 // nothing running: every job ends by itself (its capture completes, fails, or reaches its deadline).
 //
 // Files: listen-<time>-<id>.wav, written under a temporary name and renamed when complete, so a listed file is always
-// whole. They are kept for retentionMinutes after they are written; older ones (only files of this pattern) are
-// deleted when a job starts and when LYNX starts. Nothing is written anywhere else; no client path is accepted.
+// whole. They are kept for retentionMinutes after they are written; older ones (only files of this exact pattern, and
+// only in this service's own folder) are deleted when a job starts and when LYNX starts. Nothing is written anywhere
+// else; no client path is accepted. A disposable profile (LYNX_PROFILE_DIR) gets a folder of its own inside the
+// profile, so a test LYNX never writes to, or cleans, the normal folder or another profile's.
 //
 // Message thread only (start / status / cancel / the timer).
 
@@ -38,7 +40,8 @@ public:
     static constexpr double maxWaitSeconds = 120.0;        // loops: for the next pass to begin
     static constexpr int retentionMinutes = 30;            // files are kept this long
 
-    explicit ListenService (AudioEngine& engine);
+    // folder: where the files go and the only folder cleaned (listenFolder() by default; the self-test passes its own)
+    explicit ListenService (AudioEngine& engine, juce::File folder = listenFolder());
     ~ListenService() override;
 
     // args: exactly one of loops (integer 1..8), seconds (0 < s <= 120), last_seconds (0 < s <= 120); optional
@@ -47,7 +50,17 @@ public:
     juce::var status (const juce::var& args);
     juce::var cancel (const juce::var& args);
 
+    // The folder of this LYNX process: <LYNX_PROFILE_DIR>/cache/LYNX listen under a disposable profile, else
+    // <JUCE temp folder>/LYNX listen (macOS ~/Library/Caches/LYNX/LYNX listen, Linux /tmp/LYNX listen, Windows
+    // %TEMP%\LYNX listen; unchanged from before).
     static juce::File listenFolder();
+    const juce::File& folder() const noexcept { return filesFolder; }
+    // Deletes the files in `folder` (not in its sub-folders, not through links) that this service wrote, last modified
+    // before `olderThan`: listen-<yyyymmdd>-<hhmmss>-<12 hex>.wav, its hidden ".<that>.partial" and the MCP's 16-bit
+    // copy "listen-...-<12 hex>-pcm16.wav" beside it. Returns how many.
+    static int cleanOldFiles (const juce::File& folder, juce::Time olderThan);
+    // a file name this service writes (the only names cleanOldFiles may delete)
+    static bool isListenFileName (const juce::String& name);
     // tests: run the timer's step now
     void step() { timerCallback(); }
 
@@ -99,9 +112,10 @@ private:
     Job& jobOf (const juce::var& args);
     Job* active();
     void forget();
-    static void cleanOldFiles();
+    void cleanOldFiles();
 
     AudioEngine& engine;
+    const juce::File filesFolder;
     std::map<juce::String, std::unique_ptr<Job>> jobs;
 };
 } // namespace lynx

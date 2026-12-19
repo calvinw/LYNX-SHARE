@@ -6,6 +6,7 @@
 
 #include "engine/AudioEngine.h"
 #include "engine/RemoteError.h"
+#include "platform/Paths.h"
 
 namespace lynx
 {
@@ -146,21 +147,54 @@ double nowMs() { return juce::Time::getMillisecondCounterHiRes(); }
 
 juce::File ListenService::listenFolder()
 {
+    // a disposable profile keeps its files (and so its cleanup) to itself; JUCE's temp folder is shared by every LYNX
+    if (const auto profile = platform::profileOverride(); profile != juce::File())
+        return profile.getChildFile ("cache").getChildFile ("LYNX listen");
     return juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("LYNX listen");
+}
+
+bool ListenService::isListenFileName (const juce::String& name)
+{
+    auto core = name;
+    if (core.startsWithChar ('.'))
+    {
+        if (! core.endsWith (".partial"))
+            return false;
+        core = core.substring (1, core.length() - 8);
+    }
+    // listen-YYYYMMDD-HHMMSS-<12 hex>.wav, or the MCP's 16-bit copy of it beside it: ...-pcm16.wav
+    if (core.endsWith ("-pcm16.wav") && ! name.startsWithChar ('.'))
+        core = core.dropLastCharacters (10) + ".wav";
+    if (core.length() != 7 + 8 + 1 + 6 + 1 + 12 + 4 || ! core.startsWith ("listen-") || ! core.endsWith (".wav"))
+        return false;
+    for (int i = 7; i < core.length() - 4; ++i)
+    {
+        const auto c = core[i];
+        const auto ok = (i == 15 || i == 22) ? c == '-' : i < 22 ? juce::CharacterFunctions::isDigit (c) : juce::CharacterFunctions::getHexDigitValue (c) >= 0;
+        if (! ok)
+            return false;
+    }
+    return true;
+}
+
+int ListenService::cleanOldFiles (const juce::File& folder, juce::Time olderThan)
+{
+    if (folder == juce::File() || ! folder.isDirectory() || folder.isSymbolicLink())
+        return 0;
+    auto deleted = 0;
+    for (const auto& f : folder.findChildFiles (juce::File::findFiles, false, "*"))
+        if (! f.isSymbolicLink() && f.getParentDirectory() == folder && isListenFileName (f.getFileName())
+            && f.getLastModificationTime() < olderThan && f.deleteFile())
+            ++deleted;
+    return deleted;
 }
 
 void ListenService::cleanOldFiles()
 {
-    const auto folder = listenFolder();
-    if (! folder.isDirectory())
-        return;
-    const auto oldest = juce::Time::getCurrentTime() - juce::RelativeTime::minutes (retentionMinutes);
-    for (const auto& f : folder.findChildFiles (juce::File::findFiles, false, "*listen-*.wav*"))
-        if (f.getLastModificationTime() < oldest)
-            f.deleteFile();
+    cleanOldFiles (filesFolder, juce::Time::getCurrentTime() - juce::RelativeTime::minutes (retentionMinutes));
 }
 
-ListenService::ListenService (AudioEngine& e) : engine (e)
+ListenService::ListenService (AudioEngine& e, juce::File folder) : engine (e), filesFolder (std::move (folder))
 {
     cleanOldFiles();
 }
@@ -281,7 +315,7 @@ juce::var ListenService::start (const juce::var& args)
     job->createdMs = nowMs();
     cleanOldFiles();
 
-    const auto folder = listenFolder();
+    const auto& folder = filesFolder;
     if (! folder.isDirectory() && ! folder.createDirectory())
         throw RemoteError ("failed", ("Can't create " + folder.getFullPathName()).toStdString());
     std::error_code ec;
@@ -431,7 +465,10 @@ void ListenService::startWriter (Job& job)
             auto* o = facts.getDynamicObject();
             const auto& c = j->capture;
             o->setProperty ("tap", "masterPostFader");
+            // latencySamples: the Master's delay compensation (how far its output lags the transport); alignmentSamples:
+            // how far the capture's boundaries were moved for it (loops: by the latency; seconds: not at all)
             o->setProperty ("latencySamples", c.latency);
+            o->setProperty ("alignmentSamples", j->kind == Kind::loops ? c.latency : 0);
             if (j->kind == Kind::loops)
             {
                 o->setProperty ("loopKind", loopKindName (c.loopKind));
@@ -447,7 +484,28 @@ void ListenService::startWriter (Job& job)
             else
             {
                 o->setProperty ("requestedSeconds", j->seconds);
-                o->setProperty ("loopWraps", c.wrapsDuring);
+                o->setProperty ("loopKind", loopKindName (c.loopKind));
+                if (c.loopKind != LiveListen::LoopKind::none)
+                {
+                    o->setProperty ("loopStartTicks", c.loopStartTick);
+                    o->setProperty ("loopEndTicks", c.loopEndTick);
+                }
+                // the starts of a new pass heard inside the file: Song-mode wraps and Pattern-mode repetitions alike
+                o->setProperty ("loopWraps", c.joinsTotal);
+                juce::Array<juce::var> joins;
+                for (int k = 0; k < c.joinCount; ++k)
+                    joins.add ((juce::int64) c.joins[(std::size_t) k]);
+                o->setProperty ("wrapOffsets", joins);
+                o->setProperty ("wrapOffsetsTruncated", c.joinsTotal > c.joinCount);
+                juce::Array<juce::var> warnings;
+                if (c.joinsUnknownAtStart)
+                    warnings.add ("The Master's delay compensation (" + juce::String (c.latency) + " samples) is longer than an audio block: a pass "
+                                  "start in the first " + juce::String (c.latency) + " frames may be missing from wrapOffsets");
+                if (c.latencyChanged)
+                    warnings.add ("The Master's delay compensation changed during the capture; latencySamples is the value at its start");
+                if (c.loopChangedDuring)
+                    warnings.add ("The loop that plays changed during the capture (mode, range or pattern); loopKind is the one at its start");
+                o->setProperty ("warnings", warnings);
                 o->setProperty ("transportStoppedAtStart", c.startedStopped);
                 o->setProperty ("transportStoppedDuring", c.stoppedDuring);
                 o->setProperty ("positionJumped", c.jumpedDuring);

@@ -245,6 +245,124 @@ TEST (live_listen_frames_mode_and_pattern_boundaries)
     CHECK (LiveListen::patternBoundaries (100.0, 0.37, 512, 3840.0, at, 8) == 0);
 }
 
+// frames mode (listen seconds=): the starts of a new pass heard inside the capture, in Song mode (transport wraps) and
+// Pattern mode (the transport never wraps: repetitions of the pattern), shifted by the Master's delay compensation; the
+// capture's own start, length and frames stay as they were (no shift)
+namespace listentests
+{
+lynx::LiveListen::Result framesCapture (lynx::LiveListen& listen, Feeder& f, std::int64_t frames, int block, double tps, bool songMode,
+                                        double loopEnd, int latency, std::vector<float>& l, std::vector<float>& r, int stoppedBlocks = 0)
+{
+    lynx::LiveListen::Request rq;
+    rq.mode = lynx::LiveListen::Mode::frames;
+    rq.frames = frames;
+    listen.arm (rq, (std::size_t) frames);
+    for (int k = 0; k < 200 && listen.state() != lynx::LiveListen::State::complete; ++k)
+        f.block (block, tps, songMode, loopEnd, 0.0, k >= stoppedBlocks, latency);
+    listen.take (l, r);
+    auto result = listen.progress();
+    listen.release();
+    return result;
+}
+
+std::vector<std::int64_t> joinsOf (const lynx::LiveListen::Result& c)
+{
+    return { c.joins.begin(), c.joins.begin() + c.joinCount };
+}
+} // namespace listentests
+
+TEST (live_listen_frames_mode_reports_song_wraps)
+{
+    using namespace lynx;
+    std::vector<float> l, r;
+    {
+        // a loop region of 1000 ticks at 1 tick per sample: wraps at device frames 1000, 2000, 3000, 4000; the capture
+        // starts after the first (sync) sub-block, at device frame 300, and keeps 3500 frames
+        LiveListen listen;
+        listentests::Feeder f { listen };
+        const auto c = listentests::framesCapture (listen, f, 3500, 300, 1.0, true, 1000.0, 0, l, r);
+        CHECK (c.state == LiveListen::State::complete);
+        CHECK (l.size() == 3500 && listentests::consecutive (l, r) && l.front() == 300.0f); // (start and audio unchanged)
+        CHECK (c.loopKind == LiveListen::LoopKind::loopRegion && c.loopEndTick == 1000.0);
+        CHECK (c.joinsTotal == 3 && listentests::joinsOf (c) == (std::vector<std::int64_t> { 700, 1700, 2700 }));
+        for (const auto at : listentests::joinsOf (c)) // (each join is the first frame of a pass in the audio)
+            CHECK ((std::int64_t) l[(std::size_t) at] % 1000 == 0);
+        CHECK (c.latency == 0 && ! c.joinsUnknownAtStart && ! c.latencyChanged && ! c.loopChangedDuring);
+    }
+    {
+        // the same with 50 samples of delay compensation on the Master: the joins are heard 50 frames later; the
+        // capture itself is not moved
+        LiveListen listen;
+        listentests::Feeder f { listen };
+        const auto c = listentests::framesCapture (listen, f, 3500, 300, 1.0, true, 1000.0, 50, l, r);
+        CHECK (l.size() == 3500 && l.front() == 300.0f);
+        CHECK (c.latency == 50 && listentests::joinsOf (c) == (std::vector<std::int64_t> { 750, 1750, 2750 }));
+    }
+    {
+        // a delay longer than the sub-block before the capture: joins from blocks before it can't be placed
+        LiveListen listen;
+        listentests::Feeder f { listen };
+        const auto c = listentests::framesCapture (listen, f, 3500, 300, 1.0, true, 1000.0, 400, l, r);
+        CHECK (c.latency == 400 && c.joinsUnknownAtStart);
+        CHECK (listentests::joinsOf (c) == (std::vector<std::int64_t> { 1100, 2100, 3100 }));
+    }
+    {
+        // no wrap inside the capture: none reported
+        LiveListen listen;
+        listentests::Feeder f { listen };
+        const auto c = listentests::framesCapture (listen, f, 600, 300, 1.0, true, 1000.0, 0, l, r);
+        CHECK (c.joinsTotal == 0 && c.joinCount == 0 && c.loopKind == LiveListen::LoopKind::loopRegion);
+    }
+}
+
+TEST (live_listen_frames_mode_reports_pattern_repetitions)
+{
+    using namespace lynx;
+    std::vector<float> l, r;
+    {
+        // Pattern mode never wraps the transport: a 960-tick pattern at 1 tick per sample repeats at device frames
+        // 960, 1920, 2880, 3840; the capture starts at device frame 256 and keeps 4000 frames
+        LiveListen listen;
+        listen.setPatternLoop (960);
+        listentests::Feeder f { listen };
+        const auto c = listentests::framesCapture (listen, f, 4000, 256, 1.0, false, 0.0, 0, l, r);
+        CHECK (c.state == LiveListen::State::complete);
+        CHECK (l.size() == 4000 && listentests::consecutive (l, r) && l.front() == 256.0f);
+        CHECK (c.loopKind == LiveListen::LoopKind::pattern && c.loopEndTick == 960.0);
+        CHECK (c.joinsTotal == 4 && listentests::joinsOf (c) == (std::vector<std::int64_t> { 704, 1664, 2624, 3584 }));
+        for (const auto at : listentests::joinsOf (c))
+            CHECK ((std::int64_t) l[(std::size_t) at] % 960 == 0);
+        CHECK (c.latency == 0);
+    }
+    {
+        // with 72 samples of delay compensation (a limiter's look-ahead): reported, and the joins heard 72 frames later
+        LiveListen listen;
+        listen.setPatternLoop (960);
+        listentests::Feeder f { listen };
+        const auto c = listentests::framesCapture (listen, f, 4000, 256, 1.0, false, 0.0, 72, l, r);
+        CHECK (c.latency == 72 && l.front() == 256.0f && l.size() == 4000);
+        CHECK (listentests::joinsOf (c) == (std::vector<std::int64_t> { 776, 1736, 2696, 3656 }));
+    }
+    {
+        // a pattern shorter than a block (100 ticks, blocks of 512): every repetition counts
+        LiveListen listen;
+        listen.setPatternLoop (100);
+        listentests::Feeder f { listen };
+        const auto c = listentests::framesCapture (listen, f, 2048, 512, 1.0, false, 0.0, 0, l, r);
+        CHECK (c.joinsTotal == 20); // (device frames 600 .. 2500 inside 512 .. 2560, the first frame excluded)
+    }
+    {
+        // playback starting from stopped on the pattern's start begins a pass; it is not a repetition
+        LiveListen listen;
+        listen.setPatternLoop (960);
+        listentests::Feeder f { listen };
+        const auto c = listentests::framesCapture (listen, f, 3000, 256, 1.0, false, 0.0, 0, l, r, 3);
+        CHECK (c.startedStopped && ! c.stoppedDuring);
+        // the play starts at device frame 768 (capture frame 512) on tick 0; repeats at ticks 960, 1920 = frames 1472, 2432
+        CHECK (listentests::joinsOf (c) == (std::vector<std::int64_t> { 1472, 2432 }));
+    }
+}
+
 TEST (rolling_log_post_fader_and_latest_segment)
 {
     using namespace lynx;

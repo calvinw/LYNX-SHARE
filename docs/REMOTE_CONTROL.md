@@ -487,11 +487,43 @@ project changes, and playback is never started, stopped, moved, soloed or reset.
   (absolute), `format` (`"wav float32"`), `sampleRate`, `channels` (2, left
   then right), `frames`, `seconds`, `peakDbfs` / `rmsDbfs` per side (`null`
   for silence), `silent`, `tap` (`masterPostFader` for live captures),
-  `latencySamples`, `warnings`, and for loops `loopKind`, `loopStartTicks`,
-  `loopEndTicks`, `passes`, `wrapOffsets` (the frames where passes 2.. begin)
-  and `framesWaited`; for seconds `loopWraps`, `transportStoppedAtStart`,
+  `latencySamples` and `alignmentSamples` (live captures, below), `warnings`,
+  and for loops `loopKind`, `loopStartTicks`, `loopEndTicks`, `passes`,
+  `wrapOffsets` (the frames where passes 2.. begin) and `framesWaited`; for
+  seconds `loopKind` (`"none"` when playback doesn't repeat or is stopped),
+  `loopStartTicks` / `loopEndTicks` (when a loop plays), `loopWraps`,
+  `wrapOffsets`, `wrapOffsetsTruncated`, `transportStoppedAtStart`,
   `transportStoppedDuring`, `positionJumped`; for history `availableFrames`,
   `partial`, `lostFrames`.
+
+What the timing fields measure (live captures):
+
+- `latencySamples`: the Master's delay compensation while the capture ran, in
+  samples — how far the Master's output lags the transport (a limiter's
+  look-ahead, a plugin's reported latency). It is a property of the Master, so
+  `loops` and `seconds` on the same Master report the same number.
+- `alignmentSamples`: how far the capture's boundaries were moved because of
+  it. `loops` starts and ends its passes where they are heard, `latencySamples`
+  after the transport's wraps, so it equals `latencySamples`. `seconds` is not
+  aligned to anything: it keeps exactly the next `round(seconds × rate)` frames
+  the Master produces from the next audio block, so it is 0.
+- A **pass start** is where the playing loop begins again, as heard (transport
+  position + `latencySamples`). In Song mode (`loopRegion`, `wholeSong`) that
+  is a **transport wrap**: the playhead jumps back to the loop's start. In
+  Pattern mode the transport **never wraps** — the playhead keeps counting up
+  and the pattern plays the position modulo its length — so a pass start is a
+  **pattern repetition**: where the position crosses a multiple of the
+  pattern's length (placed as the scheduler places a note on the pattern's
+  first tick). Playback starting, or a seek landing, on the pattern's start is
+  not counted as a repetition.
+- `wrapOffsets` (both modes) lists the pass starts inside the file as frame
+  offsets from its first frame (0 < offset < `frames`): for `loops` the joins
+  between its passes, for `seconds` every pass start that falls inside it, of
+  either kind. `loopWraps` (seconds) is how many there were; `wrapOffsets`
+  holds the first 1024 (`wrapOffsetsTruncated` says when there were more). A
+  warning says when the Master's delay is longer than an audio block (a pass
+  start in the first `latencySamples` frames may then be missing), when the
+  delay changed, or when the loop changed during the capture.
 - `listen.cancel {jobId}` stops a waiting or capturing job (nothing is kept).
 
 One job runs at a time; a second `listen.start` is `busy`. A loops capture
@@ -516,11 +548,17 @@ audio.
 Files: 32-bit float stereo WAV at the device rate, named
 `listen-<date>-<time>-<jobId>.wav` in LYNX's own folder `LYNX listen` under
 JUCE's temporary folder for the app (`~/Library/Caches/LYNX/LYNX listen` on
-macOS; the full path is in `path`), made private to the user (0700). A file is written under a hidden
+macOS, `/tmp/LYNX listen` on Linux, `%TEMP%\LYNX listen` on Windows; the full
+path is in `path`), made private to the user (0700). A LYNX started with a
+disposable profile (`LYNX_PROFILE_DIR`) uses `<profile>/cache/LYNX listen`
+instead, so its files and its cleanup stay inside the profile and never reach
+the normal folder or another profile's. A file is written under a hidden
 temporary name and renamed when complete, so a listed file is always whole. No
 client path is accepted. Files are kept for 30 minutes, then deleted when the
-next job starts or LYNX starts (only `listen-*.wav` files in that folder; the
-Audio logger's own files are never touched). Memory: a loops capture sets aside
+next job starts or LYNX starts — only in that LYNX's own folder, not in
+sub-folders or through links, and only files named exactly as the service
+writes them (`listen-YYYYMMDD-HHMMSS-<12 hex digits>.wav`, its hidden
+`.partial`, and the MCP's 16-bit copy `…-pcm16.wav` beside it); the Audio logger's own files are never touched. Memory: a loops capture sets aside
 124 s of stereo float at the device rate (about 45 MiB at 48 kHz), a seconds
 capture what it needs, freed when the file is written.
 

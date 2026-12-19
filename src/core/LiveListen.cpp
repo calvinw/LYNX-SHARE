@@ -68,6 +68,7 @@ bool LiveListen::arm (const Request& r, std::size_t bufferFrames)
     latency = -1;
     latched = false;
     synced = false;
+    lastPlaying = false;
     result = {};
     result.mode = r.mode;
     result.passesWanted = r.mode == Mode::loops ? r.passes : 0;
@@ -157,7 +158,8 @@ void LiveListen::finish() noexcept
 {
     result.framesKept = endFrame - startFrame;
     result.framesWaited = startFrame;
-    result.latency = std::max (0, latency);
+    if (request.mode == Mode::loops) // (frames mode took it when it began)
+        result.latency = std::max (0, latency);
     result.passesDone = passesNow.load (std::memory_order_relaxed);
     keptNow.store (result.framesKept, std::memory_order_relaxed);
     auto s = stateNow.load (std::memory_order_seq_cst);
@@ -192,8 +194,7 @@ void LiveListen::pushBlock (const float* l, const float* r, int n) noexcept
         subPushed += n;
         if (startFrame >= 0)
             keptNow.store (std::max<std::int64_t> (0, std::min (stream, endFrame >= 0 ? endFrame : stream) - startFrame), std::memory_order_relaxed);
-        if (request.mode == Mode::frames && stream >= endFrame)
-            finish();
+        // (frames mode completes at the sub-block's end, in subBlock, once its transport facts are known)
     }
     busy.store (false, std::memory_order_seq_cst);
 }
@@ -217,6 +218,93 @@ void LiveListen::boundary (std::int64_t at, const SubBlock& b) noexcept
         result.boundaries[(std::size_t) result.boundaryCount++] = at - startFrame;
     if (done >= request.passes)
         endFrame = at;
+}
+
+void LiveListen::framesSubBlock (const SubBlock& b, std::int64_t subStart, bool syncBlock) noexcept
+{
+    // the capture's first frame is stream frame 0 (pushBlock keeps from the first push after the sync sub-block)
+    if (syncBlock)
+    {
+        latency = b.latency;
+        result.latency = b.latency;
+        result.joinsUnknownAtStart = b.latency > b.frames;
+    }
+    else
+    {
+        if (! b.playing && subStart <= 0)
+            result.startedStopped = true;
+        else if (! b.playing && lastPlaying) // (a stop after it played; staying stopped from the start is not one)
+            result.stoppedDuring = true;
+        if (b.latency != latency)
+            result.latencyChanged = true;
+        latency = b.latency;
+    }
+    const auto jumped = b.userJumps != lastUserJumps;
+    if (! syncBlock && (jumped || b.jumpedAtEnd))
+        result.jumpedDuring = true;
+
+    if (b.playing && b.tps > 0.0)
+    {
+        // which loop plays (none: the playback does not repeat)
+        auto kind = LoopKind::none;
+        double loopStart = 0.0, loopEnd = 0.0;
+        const auto pattern = (double) patternTicks.load (std::memory_order_relaxed);
+        if (! b.songMode)
+        {
+            if (! b.linearPattern && pattern > 0.0)
+            {
+                kind = LoopKind::pattern;
+                loopEnd = pattern;
+            }
+        }
+        else if (b.looping)
+        {
+            kind = b.regionOn ? LoopKind::loopRegion : LoopKind::wholeSong;
+            loopStart = b.wrapTo;
+            loopEnd = b.loopEnd;
+        }
+        if (! latched)
+        {
+            latched = true;
+            result.loopKind = kind;
+            result.loopStartTick = loopStart;
+            result.loopEndTick = loopEnd;
+        }
+        else if (kind != result.loopKind || loopStart != result.loopStartTick || loopEnd != result.loopEndTick)
+            result.loopChangedDuring = true;
+
+        // the passes that start in this sub-block, heard `latency` frames later
+        std::array<int, 64> offsets {}; // (a pattern shorter than a block repeats more than once in it)
+        auto count = 0;
+        if (kind == LoopKind::pattern)
+        {
+            count = patternBoundaries (b.startTick, b.tps, b.frames, pattern, offsets.data(), (int) offsets.size());
+            // playback starting (or a seek landing) on the pattern's start begins a pass, it doesn't repeat one
+            if (count > 0 && offsets[0] == 0 && ! syncBlock && (! lastPlaying || jumped))
+                std::copy (offsets.begin() + 1, offsets.begin() + count--, offsets.begin());
+        }
+        else if (kind != LoopKind::none)
+        {
+            if (b.wrappedAtStart)
+                offsets[(std::size_t) count++] = 0;
+            if (b.wrappedAtEnd)
+                offsets[(std::size_t) count++] = b.frames;
+        }
+        for (int k = 0; k < count; ++k)
+        {
+            const auto at = subStart + offsets[(std::size_t) k] + b.latency;
+            if (at <= 0 || at >= request.frames)
+                continue;
+            ++result.joinsTotal;
+            if (result.joinCount < Result::maxJoins)
+                result.joins[(std::size_t) result.joinCount++] = at;
+        }
+    }
+    lastPlaying = b.playing;
+    lastEndTick = b.endTick;
+    lastUserJumps = b.userJumps;
+    if (! syncBlock && endFrame >= 0 && stream >= endFrame)
+        finish();
 }
 
 void LiveListen::subBlock (const SubBlock& b) noexcept
@@ -244,6 +332,8 @@ void LiveListen::subBlock (const SubBlock& b) noexcept
         lastUserJumps = b.userJumps;
         if (request.mode == Mode::loops && ! b.playing)
             return fail (Failure::stopped);
+        if (request.mode == Mode::frames) // (its frames came before the capture's first: it may still place a join)
+            return framesSubBlock (b, -(std::int64_t) b.frames, true);
         // the loop wrapped right after it: the next frame pushed is a pass's first (its own frames weren't kept, but
         // none of the new pass is lost)
         if (request.mode == Mode::loops && b.songMode && b.looping && b.wrappedAtEnd)
@@ -263,19 +353,7 @@ void LiveListen::subBlock (const SubBlock& b) noexcept
     const auto subStart = stream - b.frames;
 
     if (request.mode == Mode::frames)
-    {
-        if (! b.playing)
-            (startFrame < 0 || subStart <= startFrame ? result.startedStopped : result.stoppedDuring) = true;
-        if (haveLast && (b.userJumps != lastUserJumps || b.jumpedAtEnd))
-            result.jumpedDuring = true;
-        if (b.wrappedAtEnd || b.wrappedAtStart)
-            ++result.wrapsDuring;
-        lastEndTick = b.endTick;
-        lastUserJumps = b.userJumps;
-        if (stream >= endFrame && endFrame >= 0)
-            finish();
-        return;
-    }
+        return framesSubBlock (b, subStart, false);
 
     // --- loops ---
     if (! b.playing)
@@ -329,7 +407,7 @@ void LiveListen::subBlock (const SubBlock& b) noexcept
         return fail (Failure::jumped);
 
     // the passes that start in this sub-block
-    std::array<int, 8> offsets {};
+    std::array<int, 64> offsets {}; // (a pattern shorter than a block repeats more than once in it)
     auto count = 0;
     if (kind == LoopKind::pattern)
         count = patternBoundaries (b.startTick, b.tps, b.frames, pattern, offsets.data(), (int) offsets.size());

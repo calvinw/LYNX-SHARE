@@ -111,9 +111,23 @@ public:
         std::int64_t framesWaited = 0;    // frames pushed before the first one kept
         std::array<std::int64_t, maxPasses + 1> boundaries {}; // frame offsets of the passes' starts (from the first kept)
         int boundaryCount = 0;
+        // the Master's delay compensation (samples) while the capture ran, both modes: how far the Master's output lags
+        // the transport. Loops mode shifts its pass boundaries by it; frames mode applies no shift to its start or end.
         int latency = 0;
         bool startedStopped = false, stoppedDuring = false, jumpedDuring = false; // frames mode: what the transport did
-        int wrapsDuring = 0; // frames mode: loop wraps inside the capture
+        // frames mode: the starts of a new pass of the playing loop heard inside the capture (frame offsets from its
+        // first frame, 0 < offset < frames), at the same audible position loops mode uses (transport + latency). In
+        // Song mode a pass starts where the transport wraps back; in Pattern mode the transport never wraps (the
+        // pattern plays the position modulo its length), so a pass starts where the position crosses a multiple of the
+        // pattern's length. joinsTotal counts them all; joins holds the first maxJoins.
+        static constexpr int maxJoins = 1024;
+        std::array<std::int64_t, maxJoins> joins {};
+        int joinCount = 0;
+        int joinsTotal = 0;
+        bool joinsUnknownAtStart = false; // frames: the latency is longer than the sub-block before the first frame, so
+                                          // a pass start in the first `latency` frames could come from a block not seen
+        bool latencyChanged = false;      // frames: the Master's delay compensation changed during the capture
+        bool loopChangedDuring = false;   // frames: the loop that plays (kind or range) changed during the capture
     };
 
     LiveListen() = default;
@@ -171,6 +185,7 @@ private:
     void fail (Failure f) noexcept;
     void finish() noexcept;
     void boundary (std::int64_t at, const SubBlock& b) noexcept; // a pass starts at stream frame `at`
+    void framesSubBlock (const SubBlock& b, std::int64_t subStart, bool syncBlock) noexcept; // frames mode's metadata
     void stopWriter() noexcept;
 
     // published state (audio thread writes it in waiting/capturing; the control side owns it otherwise)
@@ -196,6 +211,7 @@ private:
     int latency = -1;
     bool latched = false; // the loop's identity below was taken
     bool synced = false;  // an endSubBlock came since arm: the pushes from here on line up with the sub-blocks
+    bool lastPlaying = false; // frames: the previous sub-block played
     Result result;
 
     mutable std::mutex control;

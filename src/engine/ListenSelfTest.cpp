@@ -8,7 +8,12 @@
 //    (loop region, started in the middle of it), with blocks that don't divide the loop, a delay ringing across the
 //    joins, a limiter's look-ahead on the Master, render-ahead, a tempo change between passes, and in Pattern mode;
 //  - seconds: exactly round(s * rate) frames, a contiguous run of the output, at 48 and 44.1 kHz; a muted Master gives
-//    silence (and JSON without -inf);
+//    silence (and JSON without -inf); with a limiter's delay compensation on the Master, in Song and Pattern mode: the
+//    capture's start and audio are not moved, latencySamples is the Master's (as loops reports it), alignmentSamples 0,
+//    and loopWraps / wrapOffsets are exactly the pass starts heard in the file (transport wraps, pattern repetitions);
+//  - files: the service's folder only; under LYNX_PROFILE_DIR the profile's own; cleanup (at start and per job)
+//    deletes only this service's expired files in its own folder, never another profile's or the normal folder's
+//    (disposable fixtures; the real cache is never handed to a service here);
 //  - refusals and failures: stopped transport, no loop (Song mode without a song), a seek or a stop during the capture,
 //    busy, cancel, bad arguments; the next request works after each;
 //  - history (last_seconds): the Audio logger off / empty / short, post fader against pre fader with the Master turned
@@ -20,7 +25,9 @@
 #include "engine/ChannelRackProcessor.h"
 #include "engine/ListenService.h"
 #include "engine/RemoteError.h"
+#include "core/Utf8Path.h"
 
+#include <filesystem>
 #include <mutex>
 
 namespace lynx
@@ -280,8 +287,12 @@ juce::String AudioEngine::listenSelfTest (const std::function<void (const juce::
         return ok;
     };
 
-    const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory)
-                            .getChildFile ("lynx-listentest-" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()));
+    // (the system temp folder, TMPDIR: on macOS JUCE's tempDirectory is ~/Library/Caches/LYNX, the normal listen
+    // folder's parent, which this test keeps away from)
+    std::error_code tempError;
+    const juce::File folder = juce::File (juce::String::fromUTF8 (upath::toUtf8 (std::filesystem::temp_directory_path (tempError)).c_str()))
+                                  .getChildFile ("lynx-listentest-" + juce::String::toHexString (juce::Random::getSystemRandom().nextInt64()));
+    const auto listenDir = folder.getChildFile ("listen"); // (every service of this test writes and cleans only here)
     folder.createDirectory();
     struct Cleanup
     {
@@ -308,7 +319,7 @@ juce::String AudioEngine::listenSelfTest (const std::function<void (const juce::
         }
         live.deviceManager.addAudioCallback (&live);
         {
-            ListenService service (live);
+            ListenService service (live, listenDir);
             body (live, service, recording);
         }
         live.stop();
@@ -608,6 +619,83 @@ juce::String AudioEngine::listenSelfTest (const std::function<void (const juce::
             check (juce::JSON::toString (status).contains ("null") && ! juce::JSON::toString (status).containsIgnoreCase ("inf"), "valid JSON for silence");
         });
 
+    // ---- 5b. seconds with delay compensation on the Master, Song and Pattern mode: latency and pass starts ---------
+    // where a seconds WAV sits in the device output: it starts within a few blocks of the request
+    auto locate = [] (Recording& rec, const Wav& w, std::int64_t armedAt, int block) {
+        const std::lock_guard<std::mutex> g (rec.lock);
+        const auto n = (std::int64_t) w.l.size();
+        for (auto i = std::max<std::int64_t> (0, armedAt - 4 * block); i <= armedAt + 64 * block && i + n <= (std::int64_t) rec.l.size(); ++i)
+        {
+            auto same = true;
+            for (std::int64_t k = 0; same && k < n; ++k)
+                same = rec.l[(std::size_t) (i + k)] == w.l[(std::size_t) k] && rec.r[(std::size_t) (i + k)] == w.r[(std::size_t) k];
+            if (same)
+                return i;
+        }
+        return (std::int64_t) -1;
+    };
+    auto checkSecondsJoins = [&] (AudioEngine& live, ListenService& service, Recording& rec, double seconds, int block, const juce::String& kind,
+                                  const std::function<std::vector<std::int64_t>()>& wraps, const juce::String& what) {
+        const auto armedAt = recorded (rec);
+        juce::String error;
+        const auto status = run (live, service, object ({ { "seconds", seconds } }), &error);
+        Wav w;
+        if (! check (status["state"].toString() == "ready" && readWav (juce::File (status["path"].toString()), w), what + ": ready (" + error + ")"))
+            return;
+        const auto rate = live.transport.sampleRate.load();
+        check ((std::int64_t) w.l.size() == std::llround (seconds * rate), what + ": exactly round(s x rate) frames");
+        pump (live, 5);
+        const auto at = locate (rec, w, armedAt, block);
+        if (! check (at >= 0, what + ": a contiguous run of the output, sample for sample, starting at the next block"))
+            return;
+        const auto latency = (int) status["latencySamples"];
+        check (latency == live.getLatencySamples() && latency > 0,
+               what + ": latencySamples is the Master's delay compensation (" + juce::String (latency) + " / " + juce::String (live.getLatencySamples()) + ")");
+        check ((int) status["alignmentSamples"] == 0, what + ": alignmentSamples 0 (the start is the next block, not moved)");
+        check (status["loopKind"].toString() == kind, what + ": loopKind " + kind + " (" + status["loopKind"].toString() + ")");
+        std::vector<std::int64_t> expected;
+        for (auto s : wraps())
+            if (s + latency - at > 0 && s + latency - at < (std::int64_t) w.l.size())
+                expected.push_back (s + latency - at);
+        std::vector<std::int64_t> got;
+        if (const auto* a = status["wrapOffsets"].getArray())
+            for (const auto& v : *a)
+                got.push_back ((std::int64_t) v);
+        juce::String want;
+        for (auto e : expected)
+            want << e << " ";
+        check (! expected.empty() && got == expected && (int) status["loopWraps"] == (int) expected.size() && ! (bool) status["wrapOffsetsTruncated"],
+               what + ": loopWraps " + juce::String ((int) status["loopWraps"]) + " and wrapOffsets are the pass starts heard in the file (expected " + want
+                   + ", got " + juce::JSON::toString (status["wrapOffsets"], true) + ")");
+        // the same Master, a loops capture: the same latency
+        const auto loops = run (live, service, object ({ { "loops", 1 } }), &error);
+        check (loops["state"].toString() == "ready" && (int) loops["latencySamples"] == latency && (int) loops["alignmentSamples"] == latency,
+               what + ": loops on the same Master reports the same latencySamples, and aligns by it (" + error + ")");
+    };
+    session (48000.0, 512, "seconds, Pattern mode, limiter on the Master", [&] (AudioEngine& live, ListenService& service, Recording& rec) {
+        auto song = listenSong (folder);
+        song.mode = PlayMode::pattern;
+        song.mixer[0].effects.push_back (makeEffectSlot (EffectKind::limiter));
+        live.setSong (song);
+        pump (live, 20);
+        live.seek (ppq / 3);
+        live.play();
+        pump (live, 5);
+        checkSecondsJoins (live, service, rec, 5.0, 512, "pattern", [&] { return patternWraps (rec, (double) bar, 512); }, "5 s of a 1-bar pattern");
+        live.stop();
+    });
+    session (48000.0, 441, "seconds, Song mode loop region, limiter on the Master", [&] (AudioEngine& live, ListenService& service, Recording& rec) {
+        auto song = listenSong (folder);
+        song.mixer[0].effects.push_back (makeEffectSlot (EffectKind::limiter));
+        live.setSong (song);
+        pump (live, 20);
+        live.seek (7 * bar);
+        live.play();
+        pump (live, 5);
+        checkSecondsJoins (live, service, rec, 9.0, 441, "loopRegion", [&] { return songWraps (rec, 8.0 * bar); }, "9 s over the bars 5-8 loop");
+        live.stop();
+    });
+
     // ---- 6. refusals and failures; the next request works ----------------------------------------------------------
     session (48000.0, 441, "refusals and failures", [&] (AudioEngine& live, ListenService& service, Recording& rec) {
         (void) rec;
@@ -747,8 +835,87 @@ juce::String AudioEngine::listenSelfTest (const std::function<void (const juce::
         live.stop();
     });
 
-    const auto folderNow = ListenService::listenFolder();
-    say ("files: " + folderNow.getFullPathName());
+    // ---- 8. files: each profile's folder and cleanup to itself (disposable fixtures only) --------------------------
+    say ("listen folders and cleanup (fixtures in " + folder.getFullPathName() + ")");
+    {
+        check (ListenService::isListenFileName ("listen-20261219-101500-0123456789ab.wav")
+                   && ListenService::isListenFileName (".listen-20261219-101500-0123456789ab.wav.partial")
+                   && ListenService::isListenFileName ("listen-20261219-101500-0123456789ab-pcm16.wav"),
+               "the service's own file names are recognised");
+        auto none = true;
+        for (const auto* n : { "listen-notes.wav", "my-listen-20261219-101500-0123456789ab.wav", "listen-20261219-101500-0123456789ab.wav.bak",
+                               "listen-20261219-101500-0123456789ab.aiff", ".listen-20261219-101500-0123456789ab.wav", "listen-2026121-101500-0123456789ab.wav",
+                               "listen-20261219-101500-0123456789xz.wav", "listen-20261219-101500-0123456789ab-pcm16.wav.bak",
+                               ".listen-20261219-101500-0123456789ab-pcm16.wav.partial" })
+            none = none && ! ListenService::isListenFileName (n);
+        check (none, "other names are not the service's (never cleaned)");
+
+        // three disposable folders as three LYNX processes would see them: a normal cache and two profiles
+        const auto normal = folder.getChildFile ("fake-normal-cache").getChildFile ("LYNX listen");
+        const auto profileA = folder.getChildFile ("profile-A").getChildFile ("cache").getChildFile ("LYNX listen");
+        const auto profileB = folder.getChildFile ("profile-B").getChildFile ("cache").getChildFile ("LYNX listen");
+        const auto old = juce::Time::getCurrentTime() - juce::RelativeTime::hours (2);
+        int serial = 0;
+        auto plant = [&] (const juce::File& dir, bool expired, const juce::String& name = {}) {
+            dir.createDirectory();
+            const auto f = dir.getChildFile (name.isNotEmpty() ? name
+                                                                : "listen-20261219-101500-" + juce::String::toHexString (0xa00000000000LL + ++serial) + ".wav");
+            f.replaceWithText ("fixture");
+            if (expired)
+                f.setLastModificationTime (old);
+            return f;
+        };
+        const auto normalOld = plant (normal, true), bOld = plant (profileB, true);
+        const auto aOld = plant (profileA, true), aPartial = plant (profileA, true, ".listen-20261219-101500-0000000000ff.wav.partial");
+        const auto aNew = plant (profileA, false), aOther = plant (profileA, true, "listen-notes.wav");
+        const auto aNested = plant (profileA.getChildFile ("sub"), true, "listen-20261219-101500-0000000000ee.wav");
+
+        // the service of profile A starts (its start-up cleanup)
+        session (48000.0, 441, "cleanup: profile A's service", [&] (AudioEngine& live, ListenService&, Recording&) {
+            ListenService a (live, profileA);
+            check (a.folder() == profileA, "the service uses the folder it was given");
+            check (! aOld.exists() && ! aPartial.exists(), "start-up: profile A's expired WAV and partial file are deleted");
+            check (aNew.exists() && aOther.exists() && aNested.exists(), "start-up: A's fresh WAV, other names and sub-folders are kept");
+            check (normalOld.exists() && bOld.exists(), "start-up: the normal folder's and profile B's expired WAVs are untouched");
+
+            // a job in profile A (its per-job cleanup), with expired files planted meanwhile in all three
+            const auto aOld2 = plant (profileA, true), bOld2 = plant (profileB, true), normalOld2 = plant (normal, true);
+            live.setSong (listenSong (folder));
+            pump (live, 20);
+            live.play();
+            pump (live, 5);
+            juce::String error;
+            const auto status = run (live, a, object ({ { "seconds", 0.25 } }), &error);
+            check (status["state"].toString() == "ready" && juce::File (status["path"].toString()).getParentDirectory() == profileA,
+                   "a job's WAV goes to the service's own folder (" + error + ")");
+            check (! aOld2.exists(), "per job: profile A's expired WAV is deleted");
+            check (bOld.exists() && bOld2.exists() && normalOld.exists() && normalOld2.exists(), "per job: profile B's and the normal folder's WAVs are untouched");
+            live.stop();
+        });
+        // and profile B's service cleans only B
+        session (48000.0, 441, "cleanup: profile B's service", [&] (AudioEngine& live, ListenService&, Recording&) {
+            ListenService b (live, profileB);
+            auto bLeft = 0;
+            for (const auto& f : profileB.findChildFiles (juce::File::findFiles, false, "listen-*.wav"))
+                bLeft += ListenService::isListenFileName (f.getFileName()) ? 1 : 0;
+            check (bLeft == 0, "profile B's service deletes B's expired WAVs");
+            check (aNew.exists() && normalOld.exists(), "... and nothing of profile A's or the normal folder's");
+        });
+
+        // this process's own folder: under LYNX_PROFILE_DIR the profile's, apart from the shared one
+        const auto mine = ListenService::listenFolder();
+        const auto shared = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("LYNX listen");
+        if (const auto profile = juce::SystemStats::getEnvironmentVariable ("LYNX_PROFILE_DIR", {}); profile.isNotEmpty())
+            check (mine.isAChildOf (juce::File (profile)) && mine != shared,
+                   "under LYNX_PROFILE_DIR the listen folder is the profile's own (" + mine.getFullPathName() + "), not " + shared.getFullPathName());
+        else
+        {
+            notes.add ("LYNX_PROFILE_DIR is not set: the profile's own folder was not checked (the normal folder is " + mine.getFullPathName() + ")");
+            say ("  note  " + notes[notes.size() - 1]);
+        }
+    }
+
+    say ("files: " + listenDir.getFullPathName() + " (removed with the test's folder)");
     for (const auto& f : made)
         f.deleteFile(); // (the self-test's own captures, nothing else in the folder)
     for (const auto& n : notes)
