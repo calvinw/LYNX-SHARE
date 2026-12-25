@@ -714,6 +714,12 @@ Shape make (Icon icon)
             fi.addRoundedRectangle (13.6f, 12.5f, 1.8f, 4.0f, 0.5f);
             fi.addRoundedRectangle (16.6f, 12.5f, 1.8f, 4.0f, 0.5f);
             break;
+        case Icon::chordSnap: // a small magnet over three stacked notes (snap to the chords)
+            magnet (0.62f, 1.0f, 1.0f);
+            fi.addRoundedRectangle (11.5f, 11.0f, 9.0f, 2.4f, 0.8f);
+            fi.addRoundedRectangle (11.5f, 14.8f, 9.0f, 2.4f, 0.8f);
+            fi.addRoundedRectangle (11.5f, 18.6f, 9.0f, 2.4f, 0.8f);
+            break;
         case Icon::tweak: // a knob with its pointer, and an arrow turning around it (the last moved control)
         {
             st.addEllipse (6.0f, 8.5f, 11.0f, 11.0f);

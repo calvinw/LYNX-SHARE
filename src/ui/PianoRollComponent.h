@@ -2,6 +2,7 @@
 
 #include "core/NoLength.h"
 #include "core/ChordLane.h"
+#include "core/ChordSnap.h"
 #include "core/EditorFeel.h" // round 190qe (R1)
 #include "core/LayoutStyle.h" // round 190td (item 76)
 #include <optional>
@@ -135,6 +136,9 @@ public:
     // Scale snap: new and moved notes (and incoming MIDI) land on the highlighted scale.
     bool isScaleSnapOn() const noexcept { return scaleSnap; }
     void setScaleSnap (bool on);
+    // Snap to chords (calvinw fork, core/ChordSnap.h): notes land on the Chord lane's chords, shown behind the grid
+    bool isChordSnapOn() const noexcept { return chordSnap; }
+    void setChordSnap (bool on);
     bool hasScale() const { return scaleIndex() > 0; } // a scale is chosen in the toolbar
     int scaleTonic() const { return hasScale() ? scaleRoot() : -1; } // its root (pitch class), or -1
     // "Fold to the scale" (round 166d, issue #14; LYNX's own — FL only highlights the scale): only the in-scale keys
@@ -579,6 +583,7 @@ private:
     juce::TextButton liveGridButton;  // round 190hr: docked, the reference's grid value ("1/16 ▾") and its menu
     IconButton ghostButton { "ghosts", Icon::ghost };
     IconButton scaleSnapButton { "scaleSnap", Icon::scaleSnap }; // snap to the scale (next to the scale box)
+    IconButton chordSnapButton { "chordSnap", Icon::chordSnap }; // snap to the Chord lane's chords (beside it)
     IconButton moreButton { "more", Icon::more }; // note operations, left-edge resize, MIDI import/export
     IconButton playButton { "play", Icon::play }; // FL's "Play / pause pattern" (EEPlayBtn); right-click: back to the last start
     IconButton followButton { "follow", Icon::follow }; // Follow (auto scrolling) on/off, EditorGlobals (round 162)
@@ -778,7 +783,16 @@ private:
     int autoKeyPattern = -1, autoKeyChannel = -1;
     std::vector<int> autoKeySelection;
     juce::PopupMenu scaleHighlightMenu(); // View › Scale highlighting
-    int snapKey (int key) const; // the key itself, or the nearest in-scale key while scale snap is on
+    // the key of a note at `tick`: the nearest note of the chord there while chord snap is on (and the lane has one there),
+    // else the nearest in-scale key while scale snap is on, else the key itself
+    int snapKey (int key, std::int64_t tick) const;
+    chordsnap::Map chordMap() const; // the Chord lane where this pattern plays, and the Snap to chords switch
+    void snapToChordMap (Pattern& p, const std::vector<int>& indices) const; // copies land on the chords too, while it is on
+    void drawChordMap (juce::Graphics& g, juce::Rectangle<int> grid, std::int64_t patternLength);
+    bool chordSnap = false;
+    std::int64_t lastChordDragTicks = 0; // (a snap-to-chords drag: the move last applied)
+    int lastChordDragKeys = 0;
+    bool lastChordDragHeld = false;
     scalesnap::Scale snapScale() const; // the chosen scale and the Snap to scale switch (core/ScaleSnap.h)
     void publishScale();
     bool scaleSnap = false;

@@ -5126,6 +5126,13 @@ public:
             return;
         }
 
+        // --chordsnapshot <prefix> (calvinw fork, Snap to chords): src/ChordSnapShot.inc
+        if (args.contains ("--chordsnapshot"))
+        {
+            setApplicationReturnValue (runChordSnapShot (args[args.indexOf ("--chordsnapshot") + 1].unquoted()) ? 0 : 1);
+            quit();
+            return;
+        }
         // --chordlane190pfshot <prefix> (round 190pf, research190oe P13 / P12): src/ChordLaneShot190pf.inc
         if (args.contains ("--chordlane190pfshot"))
         {
@@ -44011,6 +44018,7 @@ private:
 #include "ModalShot190mc.inc" // round 190mc
 #include "KeysShot190nu.inc" // round chord2_190nu
 #include "SectionsShot190ol.inc" // round 190ol (research190oe P1 / P6)
+#include "ChordSnapShot.inc" // calvinw fork: Snap to chords
 #include "ChordLaneShot190pf.inc" // round 190pf (research190oe P13 / P12)
 #include "PrShot190jv.inc" // round 190jv
 #include "HostPlay190ll.inc" // round 190ll (issue #199)

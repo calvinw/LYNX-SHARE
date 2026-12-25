@@ -37,6 +37,7 @@ enum class Icon
     dice,       // Channel Rack: Loop Starter (round 168b)
     stretch,    // Playlist: stretch audio when resizing audio clips (round 168f)
     scaleSnap,  // Piano Roll: snap to the scale (a small magnet over keys; round 170e)
+    chordSnap,  // Piano Roll: snap to the chords (a small magnet over a chord; calvinw fork)
     tweak,      // the toolbar's last tweaked parameter: a knob with a turning arrow (round 170e)
     slide,      // Piano Roll: new notes slide (a note with a glide arrow; round 170e)
     chord,      // Piano Roll: the chord stamp (three stacked notes; round 170e)
